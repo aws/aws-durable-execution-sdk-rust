@@ -2,6 +2,8 @@
 
 #[cfg(feature = "aurora")]
 mod aurora;
+#[cfg(any(feature = "cloudwatch-logs", feature = "aurora"))]
+mod call_error;
 #[cfg(feature = "cloudwatch-logs")]
 mod cloudwatch_logs;
 mod lambda_log;
