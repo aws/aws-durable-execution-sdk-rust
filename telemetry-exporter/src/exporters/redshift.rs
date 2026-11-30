@@ -2,9 +2,9 @@
 
 use aws_durable_execution_sdk::BoxError;
 use aws_sdk_redshiftdata::Client;
-use aws_sdk_redshiftdata::error::DisplayErrorContext;
 use aws_sdk_redshiftdata::types::SqlParameter;
 
+use super::call_error::call_error;
 use crate::exporter::{ExportFuture, TelemetryExporter};
 use crate::record::{ExecutionStatus, TelemetryRecord};
 use crate::render::{OperationsFormat, render_json};
@@ -221,11 +221,7 @@ impl RedshiftExporter {
             .set_parameters(Some(parameters.collect()))
             .send()
             .await
-            // The `Display` text of an `SdkError` is a fixed string for each
-            // variant. The service's error code and message are in its
-            // sources, and the scheduler logs only the `Display` text. So the
-            // text here includes the sources.
-            .map_err(|error| format!("ExecuteStatement failed: {}", DisplayErrorContext(&error)))?;
+            .map_err(|error| call_error("ExecuteStatement", &error))?;
         Ok(())
     }
 }
