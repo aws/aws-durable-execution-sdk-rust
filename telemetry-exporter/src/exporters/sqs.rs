@@ -11,8 +11,9 @@ use crate::exporter::{ExportFuture, TelemetryExporter};
 use crate::record::{ExecutionStatus, TelemetryRecord};
 use crate::render::{OperationsFormat, render_json};
 
-/// The longest `MessageGroupId` or `MessageDeduplicationId` that a FIFO
-/// queue accepts, in characters.
+/// The longest `MessageGroupId` or `MessageDeduplicationId` that the
+/// exporter sends as given, in UTF-16 code units. The exporter hashes a
+/// longer ID.
 const MAX_FIFO_ID_LENGTH: usize = 128;
 
 /// Sends each record as one message to an SQS queue.
@@ -21,13 +22,12 @@ const MAX_FIFO_ID_LENGTH: usize = 128;
 /// attributes: `status`, the record's execution status, and
 /// `functionName`.
 ///
-/// A queue URL that ends in `.fifo` names a FIFO queue. For a FIFO queue,
-/// the message group ID is the configured group ID, or the execution ARN
-/// when none is configured. The deduplication ID is
-/// `{executionArn}:{emittedAt}`. SQS limits both IDs to 128 characters.
-/// The exporter replaces an ID that is longer than 128 UTF-16 code units
-/// with the lowercase hex SHA-256 digest of the ID's UTF-8 bytes. A
-/// standard queue receives neither ID.
+/// The exporter treats a queue URL that ends in `.fifo` as a FIFO queue.
+/// For a FIFO queue, the message group ID is the configured group ID, or
+/// the execution ARN when none is configured. The deduplication ID is
+/// `{executionArn}:{emittedAt}`. The exporter replaces an ID that is longer
+/// than 128 UTF-16 code units with the lowercase hex SHA-256 digest of the
+/// ID's UTF-8 bytes. Any other queue URL gets neither ID.
 ///
 /// The function's role needs `sqs:SendMessage` on the queue.
 #[derive(Debug)]
@@ -139,11 +139,11 @@ fn status_text(status: ExecutionStatus) -> &'static str {
     }
 }
 
-/// `value` when it fits the FIFO ID limit, otherwise the lowercase hex
-/// SHA-256 digest of its UTF-8 bytes, which is 64 characters.
+/// `value` when it is at most [`MAX_FIFO_ID_LENGTH`] long, otherwise the
+/// lowercase hex SHA-256 digest of its UTF-8 bytes, which is 64 characters.
 ///
-/// The length is the number of UTF-16 code units. For the ASCII text
-/// that SQS accepts in an ID, this equals the number of characters.
+/// The length is the number of UTF-16 code units. For ASCII text, this
+/// equals the number of characters.
 fn fifo_id(value: &str) -> String {
     if value.encode_utf16().count() <= MAX_FIFO_ID_LENGTH {
         return value.to_owned();
@@ -175,7 +175,7 @@ impl SqsExporterBuilder {
     }
 
     /// Sets the largest record, in bytes, before truncation. The default
-    /// is 256,000, which fits the SQS message limit of 256 KiB.
+    /// is 256,000.
     pub fn max_record_size_bytes(mut self, max: usize) -> Self {
         self.max_record_size_bytes = max;
         self
@@ -211,7 +211,7 @@ impl SqsExporterBuilder {
     pub fn build(self) -> SqsExporter {
         #[expect(
             clippy::case_sensitive_file_extension_comparisons,
-            reason = "the queue URL is not a file path, and SQS requires the exact lowercase suffix `.fifo` on a FIFO queue name"
+            reason = "the queue URL is not a file path, and the exporter matches the exact lowercase suffix `.fifo`"
         )]
         let is_fifo = self.queue_url.ends_with(".fifo");
         SqsExporter {
