@@ -2,10 +2,9 @@
 
 use aws_durable_execution_sdk::BoxError;
 use aws_sdk_s3::Client;
-use aws_sdk_s3::error::DisplayErrorContext;
 use aws_sdk_s3::primitives::ByteStream;
 
-use super::call_error;
+use super::call_error::call_error;
 use crate::exporter::{ExportFuture, TelemetryExporter};
 use crate::record::TelemetryRecord;
 use crate::render::{OperationsFormat, render_json};
@@ -127,7 +126,7 @@ impl S3Exporter {
             .body(ByteStream::from(body.into_bytes()))
             .send()
             .await
-            .map_err(|error| call_error("PutObject", DisplayErrorContext(&error)))?;
+            .map_err(|error| call_error("PutObject", &error))?;
         Ok(())
     }
 }

@@ -5,12 +5,13 @@ use std::sync::Mutex;
 
 use aws_durable_execution_sdk::BoxError;
 use aws_sdk_cloudwatchlogs::Client;
-use aws_sdk_cloudwatchlogs::error::{DisplayErrorContext, SdkError};
+use aws_sdk_cloudwatchlogs::error::SdkError;
 use aws_sdk_cloudwatchlogs::operation::create_log_stream::CreateLogStreamError;
 use aws_sdk_cloudwatchlogs::operation::put_log_events::{PutLogEventsError, PutLogEventsOutput};
 use aws_sdk_cloudwatchlogs::types::InputLogEvent;
 
 use super::DEFAULT_MAX_RECORD_SIZE_BYTES;
+use super::call_error::call_error;
 use crate::exporter::{ExportFuture, TelemetryExporter};
 use crate::record::TelemetryRecord;
 use crate::render::{OperationsFormat, render_json};
@@ -180,14 +181,6 @@ impl CloudWatchLogsExporter {
             .await
             .map_err(Box::new)
     }
-}
-
-/// The export error for a failed call of `operation`.
-fn call_error<E>(operation: &str, error: &SdkError<E>) -> BoxError
-where
-    E: std::error::Error + 'static,
-{
-    super::call_error(operation, DisplayErrorContext(error))
 }
 
 /// Whether `PutLogEvents` failed because the log stream does not exist.
