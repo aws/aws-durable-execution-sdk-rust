@@ -134,3 +134,4 @@ is not a member of the root workspace.
 `make workspaces WORKSPACES=telemetry-exporter` checks the formatting,
 builds, lints, runs the tests and builds the docs. It lints, tests and
 builds the docs twice: with no feature and with every feature.
+It also lints once for each feature alone.
