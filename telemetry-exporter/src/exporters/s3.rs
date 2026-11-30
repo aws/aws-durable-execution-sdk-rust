@@ -13,8 +13,7 @@ use crate::timestamp::{Civil, parse_iso_ms};
 /// The default key prefix.
 const DEFAULT_PREFIX: &str = "durable-execution-telemetry/";
 
-/// The default record size limit, in bytes. S3 has no small per-object
-/// limit, so this is a guard against an unbounded record.
+/// The default record size limit, in bytes.
 const DEFAULT_MAX_RECORD_SIZE_BYTES: usize = 5_000_000;
 
 /// The partition a record's object key has, between the prefix and the file
