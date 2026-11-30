@@ -11,8 +11,7 @@ use crate::exporter::{ExportFuture, TelemetryExporter};
 use crate::record::TelemetryRecord;
 use crate::render::{OperationsFormat, render_json};
 
-/// The default record size limit: the Firehose limit of 1,000 KiB for one
-/// record, rounded down to 1,000,000 bytes.
+/// The default record size limit, in bytes.
 const DEFAULT_MAX_RECORD_SIZE_BYTES: usize = 1_000_000;
 
 /// Sends each record to a Firehose delivery stream.
@@ -110,9 +109,8 @@ impl FirehoseExporterBuilder {
     }
 
     /// Sets the largest record, in bytes, before truncation. The default is
-    /// 1,000,000, below the Firehose limit of 1,000 KiB for one record. The
-    /// limit applies to the record's JSON. The newline that the exporter
-    /// appends adds one byte.
+    /// 1,000,000. The limit applies to the record's JSON. The newline that
+    /// the exporter appends adds one byte.
     pub fn max_record_size_bytes(mut self, max: usize) -> Self {
         self.max_record_size_bytes = max;
         self
