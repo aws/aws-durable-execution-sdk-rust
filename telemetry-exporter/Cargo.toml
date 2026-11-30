@@ -51,9 +51,9 @@ workspace = true
 # an exporter that the build enables.
 [features]
 # Enables `CloudWatchLogsExporter`.
-cloudwatch-logs = ["dep:aws-config", "dep:aws-sdk-cloudwatchlogs"]
+cloudwatch-logs = ["dep:aws-config", "dep:aws-sdk-cloudwatchlogs", "dep:aws-smithy-types"]
 # Enables `FirehoseExporter`.
-firehose = ["dep:aws-config", "dep:aws-sdk-firehose"]
+firehose = ["dep:aws-config", "dep:aws-sdk-firehose", "dep:aws-smithy-types"]
 
 [dependencies]
 aws-durable-execution-sdk = { path = ".." }
@@ -73,6 +73,8 @@ aws-sdk-firehose = { version = "1", optional = true, default-features = false, f
     "default-https-client",
     "rt-tokio",
 ] }
+# The shared `call_error` formats a service error with `DisplayErrorContext`.
+aws-smithy-types = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.44", features = ["rt", "sync"] }

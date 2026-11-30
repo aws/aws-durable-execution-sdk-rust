@@ -1,5 +1,7 @@
 //! The exporters this crate ships.
 
+#[cfg(any(feature = "cloudwatch-logs", feature = "firehose"))]
+mod call_error;
 #[cfg(feature = "cloudwatch-logs")]
 mod cloudwatch_logs;
 #[cfg(feature = "firehose")]
