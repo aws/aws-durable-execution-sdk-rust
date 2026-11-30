@@ -51,9 +51,9 @@ workspace = true
 # an exporter that the build enables.
 [features]
 # Enables `CloudWatchLogsExporter`.
-cloudwatch-logs = ["dep:aws-config", "dep:aws-sdk-cloudwatchlogs"]
+cloudwatch-logs = ["dep:aws-config", "dep:aws-sdk-cloudwatchlogs", "dep:aws-smithy-types"]
 # Enables `SqsExporter`.
-sqs = ["dep:aws-config", "dep:aws-sdk-sqs", "dep:sha2"]
+sqs = ["dep:aws-config", "dep:aws-sdk-sqs", "dep:sha2", "dep:aws-smithy-types"]
 
 [dependencies]
 aws-durable-execution-sdk = { path = ".." }
@@ -73,6 +73,8 @@ aws-sdk-sqs = { version = "1", optional = true, default-features = false, featur
     "default-https-client",
     "rt-tokio",
 ] }
+# The shared `call_error` formats a service error with `DisplayErrorContext`.
+aws-smithy-types = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The SQS exporter hashes a FIFO ID that is over the length limit. The root

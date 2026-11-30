@@ -125,6 +125,7 @@ dependencies = [
  "aws-sdk-cloudwatchlogs",
  "aws-sdk-sqs",
  "aws-smithy-mocks",
+ "aws-smithy-types",
  "serde",
  "serde_json",
  "sha2 0.10.9",

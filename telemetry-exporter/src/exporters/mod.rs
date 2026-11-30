@@ -1,5 +1,7 @@
 //! The exporters this crate ships.
 
+#[cfg(any(feature = "cloudwatch-logs", feature = "sqs"))]
+mod call_error;
 #[cfg(feature = "cloudwatch-logs")]
 mod cloudwatch_logs;
 mod lambda_log;

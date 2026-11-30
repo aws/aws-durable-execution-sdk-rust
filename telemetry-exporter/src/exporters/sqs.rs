@@ -2,11 +2,11 @@
 
 use aws_durable_execution_sdk::BoxError;
 use aws_sdk_sqs::Client;
-use aws_sdk_sqs::error::{DisplayErrorContext, SdkError};
 use aws_sdk_sqs::types::MessageAttributeValue;
 use sha2::{Digest, Sha256};
 
 use super::DEFAULT_MAX_RECORD_SIZE_BYTES;
+use super::call_error::call_error;
 use crate::exporter::{ExportFuture, TelemetryExporter};
 use crate::record::{ExecutionStatus, TelemetryRecord};
 use crate::render::{OperationsFormat, render_json};
@@ -149,19 +149,6 @@ fn fifo_id(value: &str) -> String {
         return value.to_owned();
     }
     format!("{:x}", Sha256::digest(value.as_bytes()))
-}
-
-/// The export error for a failed call of `operation`.
-///
-/// The `Display` text of an `SdkError` is a fixed string for each variant,
-/// such as "service error". The service's error code and message are in
-/// the error's sources. The scheduler logs only the `Display` text of an
-/// export error. So the text here includes the sources.
-fn call_error<E>(operation: &str, error: &SdkError<E>) -> BoxError
-where
-    E: std::error::Error + 'static,
-{
-    format!("{operation} failed: {}", DisplayErrorContext(error)).into()
 }
 
 impl SqsExporterBuilder {
