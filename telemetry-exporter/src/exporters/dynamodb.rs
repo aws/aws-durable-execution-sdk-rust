@@ -21,13 +21,6 @@ const DEFAULT_SORT_KEY: &str = "sk";
 /// The default record size limit, in bytes.
 const DEFAULT_MAX_RECORD_SIZE_BYTES: usize = 400_000;
 
-/// The largest integer, 2^53 - 1, that a JSON number holds without losing
-/// precision in an IEEE 754 double.
-const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-
-/// [`MAX_SAFE_INTEGER`] as a double. The value is exact in a double.
-const MAX_SAFE_FLOAT: f64 = 9_007_199_254_740_991.0;
-
 /// Writes each record as one item to a `DynamoDB` table.
 ///
 /// The item holds the `operationsByName` form of the record, one attribute
@@ -95,11 +88,6 @@ impl DynamoDbExporter {
     }
 
     /// The item for `record`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the record has a number that [`attribute_value`]
-    /// rejects.
     fn item(&self, record: &TelemetryRecord) -> Result<HashMap<String, AttributeValue>, BoxError> {
         // The scheduler truncated the record to the size of the
         // `operations_format` rendering. So the same format is rendered here.
@@ -113,7 +101,7 @@ impl DynamoDbExporter {
             .expect("a rendered record is a JSON object");
         let mut item = HashMap::with_capacity(fields.len() + 2);
         for (name, value) in fields {
-            item.insert(name.clone(), attribute_value(value)?);
+            item.insert(name.clone(), attribute_value(value));
         }
         item.insert(
             self.partition_key.clone(),
@@ -149,48 +137,22 @@ impl DynamoDbExporter {
 /// (`S`), a number is a number (`N`), a boolean is a boolean (`BOOL`) and
 /// `null` is `NULL`. An empty string, array or object keeps its type.
 ///
-/// # Errors
-///
-/// Returns an error for a number whose magnitude is above 2^53 - 1. A
-/// number of that size can lose precision before it reaches this function.
-/// So the record is not written.
-fn attribute_value(value: &Value) -> Result<AttributeValue, BoxError> {
-    Ok(match value {
+/// The text of a number is the text `serde_json` writes. So an integer
+/// keeps every digit.
+fn attribute_value(value: &Value) -> AttributeValue {
+    match value {
         Value::Null => AttributeValue::Null(true),
         Value::Bool(flag) => AttributeValue::Bool(*flag),
         Value::String(text) => AttributeValue::S(text.clone()),
-        Value::Number(number) => {
-            let safe = if let Some(int) = number.as_i64() {
-                int.unsigned_abs() <= MAX_SAFE_INTEGER
-            } else if let Some(int) = number.as_u64() {
-                int <= MAX_SAFE_INTEGER
-            } else {
-                // A number that is neither integer type is a finite `f64`.
-                number
-                    .as_f64()
-                    .is_some_and(|float| float.abs() <= MAX_SAFE_FLOAT)
-            };
-            if !safe {
-                return Err(format!(
-                    "the number {number} is outside the range -(2^53 - 1) to 2^53 - 1"
-                )
-                .into());
-            }
-            AttributeValue::N(number.to_string())
-        }
-        Value::Array(items) => AttributeValue::L(
-            items
-                .iter()
-                .map(attribute_value)
-                .collect::<Result<Vec<_>, _>>()?,
-        ),
+        Value::Number(number) => AttributeValue::N(number.to_string()),
+        Value::Array(items) => AttributeValue::L(items.iter().map(attribute_value).collect()),
         Value::Object(fields) => AttributeValue::M(
             fields
                 .iter()
-                .map(|(name, field)| Ok((name.clone(), attribute_value(field)?)))
-                .collect::<Result<HashMap<_, _>, BoxError>>()?,
+                .map(|(name, field)| (name.clone(), attribute_value(field)))
+                .collect(),
         ),
-    })
+    }
 }
 
 impl DynamoDbExporterBuilder {
@@ -395,7 +357,7 @@ mod tests {
             "n": null,
             "l": [1, "a", [], {}],
         });
-        let converted = attribute_value(&value).ok();
+        let converted = attribute_value(&value);
         let expected = AttributeValue::M(HashMap::from([
             ("s".to_owned(), text("x")),
             ("empty".to_owned(), text("")),
@@ -413,48 +375,38 @@ mod tests {
                 ]),
             ),
         ]));
-        assert_eq!(converted, Some(expected));
+        assert_eq!(converted, expected);
     }
 
     #[test]
-    fn numbers_up_to_the_safe_integer_limit_convert() {
+    fn an_integer_keeps_every_digit() {
         for (number, text) in [
-            (json!(9_007_199_254_740_991_i64), "9007199254740991"),
-            (json!(-9_007_199_254_740_991_i64), "-9007199254740991"),
-            (json!(9_007_199_254_740_991_u64), "9007199254740991"),
-            (json!(9_007_199_254_740_991.0_f64), "9007199254740991.0"),
+            (json!(u64::MAX), "18446744073709551615"),
+            (json!(i64::MIN), "-9223372036854775808"),
+            (json!(9_007_199_254_740_993_i64), "9007199254740993"),
         ] {
             assert_eq!(
-                attribute_value(&number).ok(),
-                Some(AttributeValue::N(text.to_owned())),
+                attribute_value(&number),
+                AttributeValue::N(text.to_owned()),
                 "{number}"
             );
         }
     }
 
     #[test]
-    fn numbers_beyond_the_safe_integer_limit_are_rejected() {
-        for number in [
-            json!(9_007_199_254_740_992_i64),
-            json!(-9_007_199_254_740_992_i64),
-            json!(i64::MIN),
-            json!(u64::MAX),
-            json!(1e300),
-            json!(-1e300),
-        ] {
-            let error = attribute_value(&number).err().map(|e| e.to_string());
-            assert!(
-                error.is_some_and(|e| e.contains("outside the range")),
-                "{number}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_number_nested_in_the_record_fails_the_item() {
+    fn a_large_integer_nested_in_the_record_is_in_the_item() {
         let mut r = record(Vec::new());
         r.output = Some(json!({"list": [{"big": u64::MAX}]}));
-        assert!(default_exporter().item(&r).is_err());
+        let item = default_exporter().item(&r).ok().unwrap_or_default();
+        let big = AttributeValue::N("18446744073709551615".to_owned());
+        let expected = AttributeValue::M(HashMap::from([(
+            "list".to_owned(),
+            AttributeValue::L(vec![AttributeValue::M(HashMap::from([(
+                "big".to_owned(),
+                big,
+            )]))]),
+        )]));
+        assert_eq!(item.get("output"), Some(&expected));
     }
 
     #[tokio::test]
@@ -495,18 +447,6 @@ mod tests {
         assert!(error.starts_with("PutItem failed: "), "{error}");
         assert!(error.contains("ResourceNotFoundException"), "{error}");
         assert_eq!(put.num_calls(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_record_with_an_unsafe_number_makes_no_call() {
-        let put = mock!(Client::put_item).then_output(|| PutItemOutput::builder().build());
-        let client = mock_client!(aws_sdk_dynamodb, RuleMode::MatchAny, [&put]);
-        let exporter = DynamoDbExporter::builder("table").client(client).build();
-
-        let mut r = record(Vec::new());
-        r.input = Some(json!(u64::MAX));
-        assert!(exporter.export(&r).await.is_err());
-        assert_eq!(put.num_calls(), 0);
     }
 
     #[tokio::test]
