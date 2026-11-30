@@ -125,6 +125,7 @@ dependencies = [
  "aws-sdk-cloudwatchlogs",
  "aws-sdk-eventbridge",
  "aws-smithy-mocks",
+ "aws-smithy-types",
  "serde",
  "serde_json",
  "test-tracing",
