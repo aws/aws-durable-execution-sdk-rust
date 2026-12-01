@@ -197,12 +197,15 @@ fn attribute_value(value: &Value, depth: usize) -> AttributeValue {
 ///
 /// The comparison uses the `f64` nearest to the number. The text of a
 /// float is the shortest text that reads back as the same `f64`. So the
-/// float compares with a bound in the same way as its text does. Every
-/// integer that a [`Number`] holds is in the range.
+/// float compares with a bound in the same way as its text does.
+///
+/// Without the `arbitrary_precision` feature of `serde_json`, every number
+/// has an `f64` value, and every integer is in the range. A number with no
+/// `f64` value is not a number attribute.
 fn is_number_attribute(number: &Number) -> bool {
     number
         .as_f64()
-        .is_none_or(|float| float == 0.0 || NUMBER_ATTRIBUTE_MAGNITUDE.contains(&float.abs()))
+        .is_some_and(|float| float == 0.0 || NUMBER_ATTRIBUTE_MAGNITUDE.contains(&float.abs()))
 }
 
 impl DynamoDbExporterBuilder {
