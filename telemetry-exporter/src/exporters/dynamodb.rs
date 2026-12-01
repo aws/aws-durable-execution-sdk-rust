@@ -534,14 +534,26 @@ mod tests {
     }
 
     #[test]
-    fn a_container_past_the_depth_limit_is_its_json_text() {
+    fn an_array_past_the_depth_limit_is_its_json_text() {
         let converted = attribute_value(&nested(MAX_CONTAINER_DEPTH + 3), 0);
-        // The innermost 3 containers are past the limit.
+        // The innermost 3 containers are past the limit. The first of them
+        // is an array.
         assert_eq!(
             descend(&converted, MAX_CONTAINER_DEPTH),
             Some(&text(&nested(3).to_string()))
         );
         assert_eq!(nested(3).to_string(), r#"[{"k":["leaf"]}]"#);
+    }
+
+    #[test]
+    fn an_object_past_the_depth_limit_is_its_json_text() {
+        // With one container fewer, the first container past the limit is
+        // an object.
+        let converted = attribute_value(&nested(MAX_CONTAINER_DEPTH + 2), 0);
+        assert_eq!(
+            descend(&converted, MAX_CONTAINER_DEPTH),
+            Some(&text(r#"{"k":["leaf"]}"#))
+        );
     }
 
     #[test]
