@@ -1,11 +1,12 @@
 //! Writes records to a `DynamoDB` table with `PutItem`.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use aws_durable_execution_sdk::BoxError;
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::types::AttributeValue;
-use serde_json::Value;
+use serde_json::{Number, Value};
 
 use super::call_error::call_error;
 use crate::exporter::{ExportFuture, TelemetryExporter};
@@ -21,6 +22,17 @@ const DEFAULT_SORT_KEY: &str = "sk";
 /// The default record size limit, in bytes.
 const DEFAULT_MAX_RECORD_SIZE_BYTES: usize = 400_000;
 
+/// The exporter writes a number as a number attribute when the number is
+/// zero or its magnitude is in this range. It writes any other number as a
+/// string attribute.
+const NUMBER_ATTRIBUTE_MAGNITUDE: Range<f64> = 1e-130..1e126;
+
+/// The most arrays and objects, each inside the previous one, that the
+/// exporter writes as lists and maps in one item attribute. The count
+/// starts at the attribute's own value. The exporter writes a deeper array
+/// or object as a string attribute.
+const MAX_CONTAINER_DEPTH: usize = 31;
+
 /// Writes each record as one item to a `DynamoDB` table.
 ///
 /// The item holds the `operationsByName` form of the record, one attribute
@@ -28,6 +40,12 @@ const DEFAULT_MAX_RECORD_SIZE_BYTES: usize = 400_000;
 /// which is the execution ARN, and the sort key attribute, which is the
 /// record's `emittedAt` time. If the record has a field with the name of a
 /// key attribute, the key replaces it.
+///
+/// A number is a number attribute, with two exceptions that are string
+/// attributes with the number's text: a magnitude of `1e126` or more, and
+/// a magnitude below `1e-130` that is not zero. An array or object that is
+/// more than 31 arrays and objects deep in one attribute is a string
+/// attribute with its JSON text.
 ///
 /// With a sort key, each record is a new item. So the table keeps the
 /// history of an execution. Without a sort key, the table must have only
@@ -101,7 +119,7 @@ impl DynamoDbExporter {
             .expect("a rendered record is a JSON object");
         let mut item = HashMap::with_capacity(fields.len() + 2);
         for (name, value) in fields {
-            item.insert(name.clone(), attribute_value(value));
+            item.insert(name.clone(), attribute_value(value, 0));
         }
         item.insert(
             self.partition_key.clone(),
@@ -133,26 +151,58 @@ impl DynamoDbExporter {
 
 /// The `DynamoDB` attribute value of a JSON value.
 ///
+/// `depth` is the number of arrays and objects that contain `value` in its
+/// item attribute. It is zero for the attribute's own value.
+///
 /// An object is a map (`M`), an array is a list (`L`), a string is a string
 /// (`S`), a number is a number (`N`), a boolean is a boolean (`BOOL`) and
 /// `null` is `NULL`. An empty string, array or object keeps its type.
 ///
 /// The text of a number is the text `serde_json` writes. So an integer
-/// keeps every digit.
-fn attribute_value(value: &Value) -> AttributeValue {
+/// keeps every digit. A number outside [`NUMBER_ATTRIBUTE_MAGNITUDE`] is a
+/// string (`S`) with the same text.
+///
+/// An array or object at `depth` [`MAX_CONTAINER_DEPTH`] or more is a
+/// string (`S`) with its JSON text. A string, number, boolean or `null`
+/// keeps its type at every depth.
+fn attribute_value(value: &Value, depth: usize) -> AttributeValue {
     match value {
         Value::Null => AttributeValue::Null(true),
         Value::Bool(flag) => AttributeValue::Bool(*flag),
         Value::String(text) => AttributeValue::S(text.clone()),
-        Value::Number(number) => AttributeValue::N(number.to_string()),
-        Value::Array(items) => AttributeValue::L(items.iter().map(attribute_value).collect()),
+        Value::Number(number) if is_number_attribute(number) => {
+            AttributeValue::N(number.to_string())
+        }
+        Value::Number(number) => AttributeValue::S(number.to_string()),
+        Value::Array(_) | Value::Object(_) if depth >= MAX_CONTAINER_DEPTH => {
+            AttributeValue::S(value.to_string())
+        }
+        Value::Array(items) => AttributeValue::L(
+            items
+                .iter()
+                .map(|item| attribute_value(item, depth + 1))
+                .collect(),
+        ),
         Value::Object(fields) => AttributeValue::M(
             fields
                 .iter()
-                .map(|(name, field)| (name.clone(), attribute_value(field)))
+                .map(|(name, field)| (name.clone(), attribute_value(field, depth + 1)))
                 .collect(),
         ),
     }
+}
+
+/// Whether the exporter writes `number` as a number attribute: the number
+/// is zero, or its magnitude is in [`NUMBER_ATTRIBUTE_MAGNITUDE`].
+///
+/// The comparison uses the `f64` nearest to the number. The text of a
+/// float is the shortest text that reads back as the same `f64`. So the
+/// float compares with a bound in the same way as its text does. Every
+/// integer that a [`Number`] holds is in the range.
+fn is_number_attribute(number: &Number) -> bool {
+    number
+        .as_f64()
+        .is_none_or(|float| float == 0.0 || NUMBER_ATTRIBUTE_MAGNITUDE.contains(&float.abs()))
 }
 
 impl DynamoDbExporterBuilder {
@@ -357,7 +407,7 @@ mod tests {
             "n": null,
             "l": [1, "a", [], {}],
         });
-        let converted = attribute_value(&value);
+        let converted = attribute_value(&value, 0);
         let expected = AttributeValue::M(HashMap::from([
             ("s".to_owned(), text("x")),
             ("empty".to_owned(), text("")),
@@ -386,7 +436,7 @@ mod tests {
             (json!(9_007_199_254_740_993_i64), "9007199254740993"),
         ] {
             assert_eq!(
-                attribute_value(&number),
+                attribute_value(&number, 0),
                 AttributeValue::N(text.to_owned()),
                 "{number}"
             );
@@ -407,6 +457,137 @@ mod tests {
             )]))]),
         )]));
         assert_eq!(item.get("output"), Some(&expected));
+    }
+
+    #[test]
+    fn a_number_outside_the_number_range_is_a_string() {
+        for (number, text) in [
+            (json!(1e126), "1e+126"),
+            (json!(-1e126), "-1e+126"),
+            (json!(1e200), "1e+200"),
+            (json!(f64::MAX), "1.7976931348623157e+308"),
+            (json!(1e-130_f64.next_down()), "9.999999999999999e-131"),
+            (json!(-1e-130_f64.next_down()), "-9.999999999999999e-131"),
+            (json!(1e-200), "1e-200"),
+            (json!(f64::MIN_POSITIVE), "2.2250738585072014e-308"),
+        ] {
+            assert_eq!(
+                attribute_value(&number, 0),
+                AttributeValue::S(text.to_owned()),
+                "{number}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_number_at_the_edge_of_the_number_range_is_a_number() {
+        for (number, text) in [
+            (json!(1e126_f64.next_down()), "9.999999999999998e+125"),
+            (json!(-1e126_f64.next_down()), "-9.999999999999998e+125"),
+            (json!(1e-130), "1e-130"),
+            (json!(-1e-130), "-1e-130"),
+            (json!(0.0), "0.0"),
+            (json!(-0.0), "-0.0"),
+            (json!(0), "0"),
+        ] {
+            assert_eq!(
+                attribute_value(&number, 0),
+                AttributeValue::N(text.to_owned()),
+                "{number}"
+            );
+        }
+    }
+
+    /// `count` containers, each inside the previous one. They alternate
+    /// between an array and an object with the key `k`. The innermost
+    /// container holds the string `leaf`.
+    fn nested(count: usize) -> Value {
+        (0..count).fold(json!("leaf"), |inner, index| {
+            if index % 2 == 0 {
+                json!([inner])
+            } else {
+                json!({ "k": inner })
+            }
+        })
+    }
+
+    /// The value inside `levels` containers of `value`: the first element
+    /// of a list, or the entry `k` of a map.
+    fn descend(value: &AttributeValue, levels: usize) -> Option<&AttributeValue> {
+        (0..levels).try_fold(value, |value, _| match value {
+            AttributeValue::L(items) => items.first(),
+            AttributeValue::M(fields) => fields.get("k"),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn containers_up_to_the_depth_limit_keep_their_types() {
+        let converted = attribute_value(&nested(MAX_CONTAINER_DEPTH), 0);
+        assert_eq!(
+            descend(&converted, MAX_CONTAINER_DEPTH),
+            Some(&text("leaf"))
+        );
+    }
+
+    #[test]
+    fn a_container_past_the_depth_limit_is_its_json_text() {
+        let converted = attribute_value(&nested(MAX_CONTAINER_DEPTH + 3), 0);
+        // The innermost 3 containers are past the limit.
+        assert_eq!(
+            descend(&converted, MAX_CONTAINER_DEPTH),
+            Some(&text(&nested(3).to_string()))
+        );
+        assert_eq!(nested(3).to_string(), r#"[{"k":["leaf"]}]"#);
+    }
+
+    #[test]
+    fn a_scalar_keeps_its_type_inside_the_deepest_container() {
+        let scalars = json!(["s", 1, true, null]);
+        let value = (1..MAX_CONTAINER_DEPTH).fold(scalars, |inner, _| json!([inner]));
+        let converted = attribute_value(&value, 0);
+        assert_eq!(
+            descend(&converted, MAX_CONTAINER_DEPTH - 1),
+            Some(&AttributeValue::L(vec![
+                text("s"),
+                AttributeValue::N("1".to_owned()),
+                AttributeValue::Bool(true),
+                AttributeValue::Null(true),
+            ]))
+        );
+    }
+
+    #[test]
+    fn the_depth_of_a_result_counts_from_its_item_attribute() {
+        // `operationsByName` and the summary of the name are the first two
+        // containers of the attribute. So the result has two fewer levels
+        // than the output, which is an attribute of its own.
+        let levels = MAX_CONTAINER_DEPTH - 2;
+        let mut operation = op("a", "SUCCEEDED");
+        operation.result = Some(nested(levels + 1));
+        let mut r = record(vec![operation]);
+        r.output = Some(nested(levels + 1));
+        let item = default_exporter().item(&r).ok().unwrap_or_default();
+
+        let result = item
+            .get("operationsByName")
+            .and_then(|by_name| match by_name {
+                AttributeValue::M(names) => names.get("a"),
+                _ => None,
+            })
+            .and_then(|summary| match summary {
+                AttributeValue::M(fields) => fields.get("result"),
+                _ => None,
+            });
+        assert_eq!(
+            result.and_then(|result| descend(result, levels)),
+            Some(&text(&nested(1).to_string()))
+        );
+        assert_eq!(
+            item.get("output")
+                .and_then(|output| descend(output, levels + 1)),
+            Some(&text("leaf"))
+        );
     }
 
     #[tokio::test]
