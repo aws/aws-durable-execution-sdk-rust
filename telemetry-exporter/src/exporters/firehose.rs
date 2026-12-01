@@ -80,11 +80,19 @@ impl FirehoseExporter {
         // `operations_format` rendering. So the same format is rendered here.
         let mut data = render_json(record, self.operations_format)?;
         data.push('\n');
+        #[expect(
+            clippy::expect_used,
+            reason = "build fails only when data is missing, and data is set"
+        )]
+        let firehose_record = Record::builder()
+            .data(Blob::new(data))
+            .build()
+            .expect("data is set");
         let client = self.client().await;
         client
             .put_record()
             .delivery_stream_name(&self.delivery_stream_name)
-            .record(Record::builder().data(Blob::new(data)).build()?)
+            .record(firehose_record)
             .send()
             .await
             .map_err(|error| call_error("PutRecord", &error))?;
