@@ -52,6 +52,11 @@ standard output. Lambda sends standard output to the function's log group.
 `CloudWatchLogsExporter` does not create the log group. Create the group
 before the function runs.
 
+`SqsExporter` writes the characters U+FFFE and U+FFFF in the message body
+as the JSON escapes `\ufffe` and `\uffff`. A JSON parser reads each escape
+as the same character. Its size limit applies to the body with those
+escapes.
+
 No cargo feature is on by default. An exporter that needs a service client
 is behind its own feature, so a build compiles only the clients of the
 exporters it enables. To use an exporter, enable its feature:
@@ -88,6 +93,11 @@ Implement the `TelemetryExporter` trait to send records anywhere else. One
 task that the plugin factory owns makes every export and every flush, one at
 a time. So an exporter never receives two calls at once. An exporter error is
 logged as a warning. It never fails the execution.
+
+The plugin measures an exporter's size limit on the text that
+`TelemetryExporter::measured_text` returns. The default is the record's
+JSON. An exporter that sends a different text overrides the method to
+return that text.
 
 To unit test an exporter, build a record with `TelemetryRecord::new` and
 `OperationRecord::new`, then assign the fields the test needs.

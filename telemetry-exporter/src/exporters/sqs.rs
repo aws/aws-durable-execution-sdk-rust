@@ -18,9 +18,14 @@ const MAX_FIFO_ID_LENGTH: usize = 128;
 
 /// Sends each record as one message to an SQS queue.
 ///
-/// The message body is the record's JSON. The message has two `String`
-/// attributes: `status`, the record's execution status, and
-/// `functionName`.
+/// The message body is the record's JSON. The body never contains the
+/// characters U+FFFE and U+FFFF. The exporter writes each one as its JSON
+/// escape, `\ufffe` or `\uffff`. A JSON parser reads the escape as the
+/// same character, so the parsed record is unchanged. The size limit
+/// applies to the body with its escapes.
+///
+/// The message has two `String` attributes: `status`, the record's
+/// execution status, and `functionName`.
 ///
 /// The exporter treats a queue URL that ends in `.fifo` as a FIFO queue.
 /// For a FIFO queue, the message group ID is the configured group ID, or
@@ -82,9 +87,9 @@ impl SqsExporter {
 
     /// Sends `record` as one message.
     async fn send(&self, record: &TelemetryRecord) -> Result<(), BoxError> {
-        // The scheduler truncated the record to the size of the
-        // `operations_format` rendering. So the same format is rendered here.
-        let body = render_json(record, self.operations_format)?;
+        // The plugin truncated the record to the size of `measured_text`,
+        // which is this same body.
+        let body = message_body(record, self.operations_format)?;
         let (group_id, deduplication_id) = if self.is_fifo {
             (
                 Some(fifo_id(
@@ -114,6 +119,21 @@ impl SqsExporter {
             .map_err(|error| call_error("SendMessage", &error))?;
         Ok(())
     }
+}
+
+/// The message body: the record's JSON in `format`, with each U+FFFE and
+/// U+FFFF written as its JSON escape.
+///
+/// The JSON holds a non-ASCII character only inside a string, and it holds
+/// each one as the character itself. So replacing the character with its
+/// escape changes no other part of the JSON.
+fn message_body(
+    record: &TelemetryRecord,
+    format: OperationsFormat,
+) -> Result<String, serde_json::Error> {
+    Ok(render_json(record, format)?
+        .replace('\u{FFFE}', "\\ufffe")
+        .replace('\u{FFFF}', "\\uffff"))
 }
 
 /// A message attribute of the data type `String`.
@@ -174,8 +194,8 @@ impl SqsExporterBuilder {
         self
     }
 
-    /// Sets the largest record, in bytes, before truncation. The default
-    /// is 256,000.
+    /// Sets the largest message body, in bytes, before truncation. The
+    /// default is 256,000.
     pub fn max_record_size_bytes(mut self, max: usize) -> Self {
         self.max_record_size_bytes = max;
         self
@@ -238,15 +258,23 @@ impl TelemetryExporter for SqsExporter {
     fn operations_format(&self) -> OperationsFormat {
         self.operations_format
     }
+
+    fn measured_text(&self, record: &TelemetryRecord) -> Result<String, BoxError> {
+        Ok(message_body(record, self.operations_format)?)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::render_value;
     use crate::render::tests::{op, record};
+    use crate::scheduler::{Scheduler, Slot, lock};
     use aws_sdk_sqs::operation::send_message::{SendMessageError, SendMessageOutput};
     use aws_sdk_sqs::types::error::InvalidMessageContents;
     use aws_smithy_mocks::{RuleMode, mock, mock_client};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
 
     const STANDARD: &str = "https://sqs.us-west-2.amazonaws.com/123456789012/telemetry";
     const FIFO: &str = "https://sqs.us-west-2.amazonaws.com/123456789012/telemetry.fifo";
@@ -309,7 +337,7 @@ mod tests {
         ] {
             assert_eq!(
                 serde_json::to_value(status).ok(),
-                Some(serde_json::Value::from(status_text(status)))
+                Some(Value::from(status_text(status)))
             );
         }
     }
@@ -403,6 +431,80 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(send.num_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_body_writes_u_fffe_and_u_ffff_as_escapes() {
+        let mut r = record(vec![op("n\u{FFFF}", "SUCCEEDED")]);
+        r.output = Some(json!({"text": "a\u{FFFE}b\u{FFFF}c"}));
+        let expected = render_value(&r, OperationsFormat::Both).ok();
+        assert!(expected.is_some());
+        let send = mock!(Client::send_message)
+            .match_requests(move |req| {
+                req.message_body().is_some_and(|body| {
+                    !body.contains(['\u{FFFE}', '\u{FFFF}'])
+                        && body.contains(r#""text":"a\ufffeb\uffffc""#)
+                        && body.contains(r#""operationsByName":{"n\uffff""#)
+                        && serde_json::from_str::<Value>(body).ok() == expected
+                })
+            })
+            .then_output(|| SendMessageOutput::builder().build());
+        let client = mock_client!(aws_sdk_sqs, RuleMode::MatchAny, [&send]);
+        let exporter = SqsExporter::builder(STANDARD)
+            .operations_format(OperationsFormat::Both)
+            .client(client)
+            .build();
+
+        assert!(exporter.export(&r).await.is_ok());
+        assert_eq!(send.num_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_size_limit_is_measured_on_the_body_with_its_escapes() {
+        // A U+FFFF is 3 bytes in the record's JSON and 6 bytes as an
+        // escape. So the body with 100 escapes is 300 bytes larger than
+        // the JSON. The limit is 150 bytes above the JSON's size. So the
+        // JSON fits the limit and the body does not.
+        let mut old = op("old", "SUCCEEDED");
+        old.start_ms = Some(1);
+        old.result = Some(json!("\u{FFFF}".repeat(100)));
+        let mut new = op("new", "SUCCEEDED");
+        new.start_ms = Some(2);
+        let r = record(vec![old, new]);
+        let limit = render_json(&r, OperationsFormat::Array).map_or(0, |json| json.len()) + 150;
+
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&bodies);
+        let send = mock!(Client::send_message)
+            .match_requests(move |req| {
+                lock(&captured).extend(req.message_body().map(ToOwned::to_owned));
+                true
+            })
+            .then_output(|| SendMessageOutput::builder().build());
+        let client = mock_client!(aws_sdk_sqs, RuleMode::MatchAny, [&send]);
+        let exporter = SqsExporter::builder(STANDARD)
+            .max_record_size_bytes(limit)
+            .client(client)
+            .build();
+
+        let scheduler = Arc::new(Scheduler::new(vec![Arc::new(exporter)]));
+        let slot = Arc::new(Slot::default());
+        scheduler.schedule(&slot, r);
+        scheduler.drain(&slot).await;
+
+        let bodies = lock(&bodies).clone();
+        let body = bodies.first().map_or("", String::as_str);
+        assert_eq!(bodies.len(), 1);
+        assert!(body.len() <= limit, "{} > {limit}", body.len());
+        // The plugin dropped the old operation's result to fit the limit.
+        let parsed: Value = serde_json::from_str(body).unwrap_or_default();
+        assert_eq!(parsed.pointer("/truncated"), Some(&json!(true)));
+        assert_eq!(
+            parsed.pointer("/operations/0/truncated"),
+            Some(&json!(true))
+        );
+        assert_eq!(parsed.pointer("/operations/0/result"), None);
+        assert_eq!(parsed.pointer("/operations/1/name"), Some(&json!("new")));
     }
 
     #[tokio::test]
