@@ -4,6 +4,7 @@
     feature = "cloudwatch-logs",
     feature = "dynamodb",
     feature = "firehose",
+    feature = "s3",
     feature = "sqs"
 ))]
 mod call_error;
@@ -14,6 +15,8 @@ mod dynamodb;
 #[cfg(feature = "firehose")]
 mod firehose;
 mod lambda_log;
+#[cfg(feature = "s3")]
+mod s3;
 #[cfg(feature = "sqs")]
 mod sqs;
 
@@ -24,6 +27,8 @@ pub use dynamodb::{DynamoDbExporter, DynamoDbExporterBuilder};
 #[cfg(feature = "firehose")]
 pub use firehose::{FirehoseExporter, FirehoseExporterBuilder};
 pub use lambda_log::LambdaLogExporter;
+#[cfg(feature = "s3")]
+pub use s3::{S3Exporter, S3ExporterBuilder, S3Partitioning};
 #[cfg(feature = "sqs")]
 pub use sqs::{SqsExporter, SqsExporterBuilder};
 

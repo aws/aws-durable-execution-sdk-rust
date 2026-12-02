@@ -3,7 +3,7 @@
 # examples/. The root workspace's direct-dependency allowlist
 # (scripts/check-direct-deps.sh) covers every root member, and this crate's
 # exporter features depend on AWS service clients
-# (aws-sdk-cloudwatchlogs, aws-sdk-dynamodb, aws-sdk-firehose,
+# (aws-sdk-cloudwatchlogs, aws-sdk-dynamodb, aws-sdk-firehose, aws-sdk-s3,
 # aws-sdk-sqs), which are not on that list. A separate workspace keeps the
 # SDK's dependency graph unchanged.
 members = ["."]
@@ -57,6 +57,8 @@ cloudwatch-logs = ["dep:aws-config", "dep:aws-sdk-cloudwatchlogs", "dep:aws-smit
 dynamodb = ["dep:aws-config", "dep:aws-sdk-dynamodb", "dep:aws-smithy-types"]
 # Enables `FirehoseExporter`.
 firehose = ["dep:aws-config", "dep:aws-sdk-firehose", "dep:aws-smithy-types"]
+# Enables `S3Exporter`.
+s3 = ["dep:aws-config", "dep:aws-sdk-s3", "dep:aws-smithy-types"]
 # Enables `SqsExporter`.
 sqs = ["dep:aws-config", "dep:aws-sdk-sqs", "dep:sha2", "dep:aws-smithy-types"]
 
@@ -79,6 +81,11 @@ aws-sdk-dynamodb = { version = "1", optional = true, default-features = false, f
     "rt-tokio",
 ] }
 aws-sdk-firehose = { version = "1", optional = true, default-features = false, features = [
+    "behavior-version-latest",
+    "default-https-client",
+    "rt-tokio",
+] }
+aws-sdk-s3 = { version = "1", optional = true, default-features = false, features = [
     "behavior-version-latest",
     "default-https-client",
     "rt-tokio",
@@ -111,6 +118,10 @@ aws-sdk-dynamodb = { version = "1", default-features = false, features = [
 ] }
 # The Firehose exporter tests mock the service client the same way.
 aws-sdk-firehose = { version = "1", default-features = false, features = [
+    "test-util",
+] }
+# The S3 exporter tests mock the service client the same way.
+aws-sdk-s3 = { version = "1", default-features = false, features = [
     "test-util",
 ] }
 # The SQS exporter tests mock the service client the same way.

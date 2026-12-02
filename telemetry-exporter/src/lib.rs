@@ -46,6 +46,7 @@
 //! | `cloudwatch-logs` | `CloudWatchLogsExporter`, which writes to a log group of your choice |
 //! | `dynamodb` | `DynamoDbExporter`, which writes each record as an item of a table |
 //! | `firehose` | `FirehoseExporter`, which sends each record to a Firehose delivery stream |
+//! | `s3` | `S3Exporter`, which writes one object per execution to a bucket |
 //! | `sqs` | `SqsExporter`, which sends each record to an SQS queue |
 
 // Compiles the README's Rust examples as doctests, so a README example that
@@ -77,6 +78,8 @@ pub use exporters::{DEFAULT_MAX_RECORD_SIZE_BYTES, LambdaLogExporter};
 pub use exporters::{DynamoDbExporter, DynamoDbExporterBuilder};
 #[cfg(feature = "firehose")]
 pub use exporters::{FirehoseExporter, FirehoseExporterBuilder};
+#[cfg(feature = "s3")]
+pub use exporters::{S3Exporter, S3ExporterBuilder, S3Partitioning};
 #[cfg(feature = "sqs")]
 pub use exporters::{SqsExporter, SqsExporterBuilder};
 pub use plugin::{DurableExecutionTelemetry, DurableExecutionTelemetryBuilder};
@@ -108,6 +111,13 @@ pub use aws_sdk_dynamodb::Client as DynamoDbClient;
 // on `aws-sdk-firehose`, for the same reason as `CloudWatchLogsClient`.
 #[cfg(feature = "firehose")]
 pub use aws_sdk_firehose::Client as FirehoseClient;
+
+// `S3ExporterBuilder::client` takes this type, which another crate defines.
+// Without the re-export, a caller would need a direct dependency on
+// `aws-sdk-s3`. The caller's version of that crate could then differ from
+// this crate's version. The two `Client` types would not match.
+#[cfg(feature = "s3")]
+pub use aws_sdk_s3::Client as S3Client;
 
 // `SqsExporterBuilder::client` takes this type, which another crate
 // defines. Without the re-export, a caller would need a direct dependency
