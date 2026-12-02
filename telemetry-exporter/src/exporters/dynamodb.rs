@@ -254,7 +254,10 @@ fn decimal_shape(text: &str) -> Option<(usize, i64)> {
         None => (mantissa, ""),
     };
     let is_digits = |part: &str| part.bytes().all(|digit| digit.is_ascii_digit());
-    if integer.is_empty() || !is_digits(integer) || !is_digits(fraction) {
+    // In a JSON number, the integer part is `0` or starts with another
+    // digit.
+    let has_extra_leading_zero = integer.len() > 1 && integer.starts_with('0');
+    if integer.is_empty() || has_extra_leading_zero || !is_digits(integer) || !is_digits(fraction) {
         return None;
     }
 
@@ -695,7 +698,7 @@ mod tests {
     fn a_text_that_is_not_a_json_number_is_not_a_number() {
         for text in [
             "", "-", "--1", "+1", ".5", "1.", "1.e5", "1e", "1e+", "e5", "1.2.3", "1e5e5", "0x10",
-            "NaN", "inf", " 1", "1 ", "١",
+            "007", "00.5", "-01", "NaN", "inf", " 1", "1 ", "١",
         ] {
             assert!(!is_number_attribute(text), "{text:?}");
         }
