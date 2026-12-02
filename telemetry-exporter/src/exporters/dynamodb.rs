@@ -1,12 +1,12 @@
 //! Writes records to a `DynamoDB` table with `PutItem`.
 
 use std::collections::HashMap;
-use std::ops::Range;
+use std::ops::RangeInclusive;
 
 use aws_durable_execution_sdk::BoxError;
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::types::AttributeValue;
-use serde_json::{Number, Value};
+use serde_json::Value;
 
 use super::call_error::call_error;
 use crate::exporter::{ExportFuture, TelemetryExporter};
@@ -22,10 +22,19 @@ const DEFAULT_SORT_KEY: &str = "sk";
 /// The default record size limit, in bytes.
 const DEFAULT_MAX_RECORD_SIZE_BYTES: usize = 400_000;
 
-/// The exporter writes a number as a number attribute when the number is
-/// zero or its magnitude is in this range. It writes any other number as a
-/// string attribute.
-const NUMBER_ATTRIBUTE_MAGNITUDE: Range<f64> = 1e-130..1e126;
+/// The most significant digits of a number that the exporter writes as a
+/// number attribute. The exporter writes a number with more significant
+/// digits as a string attribute.
+const MAX_NUMBER_ATTRIBUTE_DIGITS: usize = 38;
+
+/// The decimal exponents of a number that the exporter writes as a number
+/// attribute. For a number that is not zero, the exponent is that of its
+/// first significant digit: 2 for `123.4`, and -3 for `0.00123`. So the
+/// magnitude is at least `1e-130` and below `1e126`. For a zero, the
+/// exponent is that of the last digit of its text: 0 for `0`, and -1 for
+/// `0.0`. The exporter writes a number with an exponent outside this range
+/// as a string attribute.
+const NUMBER_ATTRIBUTE_EXPONENT: RangeInclusive<i64> = -130..=125;
 
 /// The most arrays and objects, each inside the previous one, that the
 /// exporter writes as lists and maps in one item attribute. The count
@@ -41,11 +50,11 @@ const MAX_CONTAINER_DEPTH: usize = 31;
 /// record's `emittedAt` time. If the record has a field with the name of a
 /// key attribute, the key replaces it.
 ///
-/// A number is a number attribute, with two exceptions that are string
-/// attributes with the number's text: a magnitude of `1e126` or more, and
-/// a magnitude below `1e-130` that is not zero. An array or object that is
-/// more than 31 arrays and objects deep in one attribute is a string
-/// attribute with its JSON text.
+/// A number is a number attribute, with three exceptions that are string
+/// attributes with the number's text: a magnitude of `1e126` or more, a
+/// magnitude below `1e-130` that is not zero, and more than 38 significant
+/// digits. An array or object that is more than 31 arrays and objects deep
+/// in one attribute is a string attribute with its JSON text.
 ///
 /// With a sort key, each record is a new item. So the table keeps the
 /// history of an execution. Without a sort key, the table must have only
@@ -159,8 +168,8 @@ impl DynamoDbExporter {
 /// `null` is `NULL`. An empty string, array or object keeps its type.
 ///
 /// The text of a number is the text `serde_json` writes. So an integer
-/// keeps every digit. A number outside [`NUMBER_ATTRIBUTE_MAGNITUDE`] is a
-/// string (`S`) with the same text.
+/// keeps every digit. A number that [`is_number_attribute`] does not
+/// accept is a string (`S`) with the same text.
 ///
 /// An array or object at `depth` [`MAX_CONTAINER_DEPTH`] or more is a
 /// string (`S`) with its JSON text. A string, number, boolean or `null`
@@ -170,10 +179,16 @@ fn attribute_value(value: &Value, depth: usize) -> AttributeValue {
         Value::Null => AttributeValue::Null(true),
         Value::Bool(flag) => AttributeValue::Bool(*flag),
         Value::String(text) => AttributeValue::S(text.clone()),
-        Value::Number(number) if is_number_attribute(number) => {
-            AttributeValue::N(number.to_string())
+        Value::Number(number) => {
+            // The decision reads the same text that the attribute holds.
+            // So the decision is about the number that the exporter sends.
+            let text = number.to_string();
+            if is_number_attribute(&text) {
+                AttributeValue::N(text)
+            } else {
+                AttributeValue::S(text)
+            }
         }
-        Value::Number(number) => AttributeValue::S(number.to_string()),
         Value::Array(_) | Value::Object(_) if depth >= MAX_CONTAINER_DEPTH => {
             AttributeValue::S(value.to_string())
         }
@@ -192,20 +207,73 @@ fn attribute_value(value: &Value, depth: usize) -> AttributeValue {
     }
 }
 
-/// Whether the exporter writes `number` as a number attribute: the number
-/// is zero, or its magnitude is in [`NUMBER_ATTRIBUTE_MAGNITUDE`].
+/// Whether the exporter writes the number with the text `text` as a number
+/// attribute.
 ///
-/// The comparison uses the `f64` nearest to the number. The text of a
-/// float is the shortest text that reads back as the same `f64`. So the
-/// float compares with a bound in the same way as its text does.
+/// The cases:
 ///
-/// Without the `arbitrary_precision` feature of `serde_json`, every number
-/// has an `f64` value, and every integer is in the range. A number with no
-/// `f64` value is not a number attribute.
-fn is_number_attribute(number: &Number) -> bool {
-    number
-        .as_f64()
-        .is_some_and(|float| float == 0.0 || NUMBER_ATTRIBUTE_MAGNITUDE.contains(&float.abs()))
+/// - `text` is not a JSON number: `false`.
+/// - The number is zero: `true` when the exponent of the last digit of
+///   `text` is in [`NUMBER_ATTRIBUTE_EXPONENT`].
+/// - Any other number: `true` when it has at most
+///   [`MAX_NUMBER_ATTRIBUTE_DIGITS`] significant digits and the exponent of
+///   its first significant digit is in [`NUMBER_ATTRIBUTE_EXPONENT`].
+///
+/// The function reads the digits of `text` and converts no digit to a
+/// float. A float has about 17 significant digits. A `serde_json` number
+/// can hold more digits than that when the `arbitrary_precision` feature of
+/// `serde_json` is on. So a float would round such a number, and the answer
+/// would be about a number that the exporter does not send.
+fn is_number_attribute(text: &str) -> bool {
+    decimal_shape(text).is_some_and(|(significant_digits, exponent)| {
+        significant_digits <= MAX_NUMBER_ATTRIBUTE_DIGITS
+            && NUMBER_ATTRIBUTE_EXPONENT.contains(&exponent)
+    })
+}
+
+/// The number of significant digits of the JSON number `text`, and the
+/// decimal exponent that [`NUMBER_ATTRIBUTE_EXPONENT`] describes.
+///
+/// A zero before the first non-zero digit or after the last non-zero digit
+/// is not a significant digit. So `0.00120` has 2 significant digits, and a
+/// zero has none.
+///
+/// The result is `None` when `text` is not a JSON number, or when the
+/// exponent does not fit in an `i64`.
+fn decimal_shape(text: &str) -> Option<(usize, i64)> {
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
+        None => (unsigned, 0),
+    };
+    let (integer, fraction) = match mantissa.split_once('.') {
+        Some((_, "")) => return None,
+        Some(parts) => parts,
+        None => (mantissa, ""),
+    };
+    let is_digits = |part: &str| part.bytes().all(|digit| digit.is_ascii_digit());
+    if integer.is_empty() || !is_digits(integer) || !is_digits(fraction) {
+        return None;
+    }
+
+    let digits = || integer.bytes().chain(fraction.bytes());
+    let digit_count = integer.len() + fraction.len();
+    let leading_zeros = digits().take_while(|&digit| digit == b'0').count();
+    if leading_zeros == digit_count {
+        // The number is zero. Its last digit is `fraction.len()` places
+        // after the decimal point.
+        let last_digit = exponent.checked_sub(i64::try_from(fraction.len()).ok()?)?;
+        return Some((0, last_digit));
+    }
+    let trailing_zeros = digits().rev().take_while(|&digit| digit == b'0').count();
+    // The first significant digit is `leading_zeros` digits after the
+    // first digit of `integer`, and that digit has the exponent
+    // `integer.len() - 1` before `exponent` is added.
+    let first_digit = exponent
+        .checked_add(i64::try_from(integer.len()).ok()?)?
+        .checked_sub(i64::try_from(leading_zeros).ok()?)?
+        .checked_sub(1)?;
+    Some((digit_count - leading_zeros - trailing_zeros, first_digit))
 }
 
 impl DynamoDbExporterBuilder {
@@ -498,6 +566,125 @@ mod tests {
                 AttributeValue::N(text.to_owned()),
                 "{number}"
             );
+        }
+    }
+
+    #[test]
+    fn a_number_text_within_the_digit_limit_is_a_number() {
+        let most_digits = "9".repeat(MAX_NUMBER_ATTRIBUTE_DIGITS);
+        for text in [
+            most_digits.clone(),
+            format!("-{most_digits}"),
+            // Zeros after the last non-zero digit are not significant.
+            format!("{most_digits}0000000000"),
+            format!("1.5{}", "0".repeat(MAX_NUMBER_ATTRIBUTE_DIGITS)),
+            // Zeros before the first non-zero digit are not significant.
+            format!("0.{}{most_digits}", "0".repeat(50)),
+            // The largest and the smallest magnitude with the most digits.
+            format!("9.{}e125", "9".repeat(MAX_NUMBER_ATTRIBUTE_DIGITS - 1)),
+            format!("1.{}1e-130", "0".repeat(MAX_NUMBER_ATTRIBUTE_DIGITS - 2)),
+        ] {
+            assert!(is_number_attribute(&text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_number_text_past_the_digit_limit_is_not_a_number() {
+        let too_many_digits = "9".repeat(MAX_NUMBER_ATTRIBUTE_DIGITS + 1);
+        for text in [
+            too_many_digits.clone(),
+            format!("-{too_many_digits}"),
+            format!("{too_many_digits}0000000000"),
+            format!("0.{}{too_many_digits}", "0".repeat(50)),
+            format!("1.{}1", "0".repeat(MAX_NUMBER_ATTRIBUTE_DIGITS - 1)),
+            format!("1.{}1e10", "0".repeat(MAX_NUMBER_ATTRIBUTE_DIGITS - 1)),
+            format!("9.{}e125", "9".repeat(MAX_NUMBER_ATTRIBUTE_DIGITS)),
+        ] {
+            assert!(!is_number_attribute(&text), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_range_of_a_number_text_is_that_of_its_first_significant_digit() {
+        let zeros = |count: usize| "0".repeat(count);
+        for (text, expected) in [
+            ("9.9e125".to_owned(), true),
+            ("1e126".to_owned(), false),
+            ("10e125".to_owned(), false),
+            ("0.1e127".to_owned(), false),
+            (format!("1{}", zeros(125)), true),
+            (format!("1{}", zeros(126)), false),
+            (format!("1{}e-75", zeros(200)), true),
+            (format!("1{}e-74", zeros(200)), false),
+            ("1e-130".to_owned(), true),
+            ("1.000e-130".to_owned(), true),
+            ("10e-131".to_owned(), true),
+            ("0.1e-129".to_owned(), true),
+            ("0.9e-130".to_owned(), false),
+            ("1e-131".to_owned(), false),
+            ("1e-400".to_owned(), false),
+            // A float rounds this text to `1e-130`.
+            ("9.9999999999999999e-131".to_owned(), false),
+            (format!("0.{}1", zeros(129)), true),
+            (format!("0.{}1", zeros(130)), false),
+            (format!("0.{}1e300", zeros(200)), true),
+        ] {
+            assert_eq!(is_number_attribute(&text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_range_of_a_zero_text_is_that_of_its_last_digit() {
+        let zeros = |count: usize| "0".repeat(count);
+        for (text, expected) in [
+            ("0".to_owned(), true),
+            ("-0".to_owned(), true),
+            ("0.0".to_owned(), true),
+            ("-0.0".to_owned(), true),
+            ("0e125".to_owned(), true),
+            ("0e126".to_owned(), false),
+            ("-0e126".to_owned(), false),
+            ("0.00e127".to_owned(), true),
+            ("0.00e128".to_owned(), false),
+            ("0e-130".to_owned(), true),
+            ("0e-131".to_owned(), false),
+            ("0.0e-129".to_owned(), true),
+            ("0.0e-130".to_owned(), false),
+            (format!("0.{}", zeros(130)), true),
+            (format!("0.{}", zeros(131)), false),
+        ] {
+            assert_eq!(is_number_attribute(&text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn each_spelling_of_an_exponent_is_read() {
+        for text in ["1E5", "1e+5", "1e005", "1.5E-3", "-1.5e+20"] {
+            assert!(is_number_attribute(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_exponent_that_does_not_fit_is_not_a_number() {
+        for text in [
+            "1e99999999999999999999",
+            "1e-99999999999999999999",
+            "0e99999999999999999999",
+            "1e9223372036854775807",
+            "0.1e-9223372036854775808",
+            "0.0e-9223372036854775808",
+        ] {
+            assert!(!is_number_attribute(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_text_that_is_not_a_json_number_is_not_a_number() {
+        for text in [
+            "", "-", "--1", "+1", ".5", "1.", "1.e5", "1e", "1e+", "e5", "1.2.3", "1e5e5", "0x10",
+            "NaN", "inf", " 1", "1 ", "١",
+        ] {
+            assert!(!is_number_attribute(text), "{text:?}");
         }
     }
 
