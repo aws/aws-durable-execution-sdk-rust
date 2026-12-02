@@ -330,9 +330,9 @@ where
     /// - The SDK does not checkpoint the hook, and the hook does not run on
     ///   replay. It runs at most once per pause. If the invocation crashes,
     ///   times out or ends as above while the hook runs, the hook's work can
-    ///   be lost. Use
-    ///   the Amazon `EventBridge` `Durable Execution Status Change` event with
-    ///   status `PAUSED` as a backup signal.
+    ///   be lost. Use the Amazon `EventBridge`
+    ///   `Durable Execution Status Change` event with status `PAUSED` as a
+    ///   backup signal.
     /// - The hook's time counts toward the function timeout.
     /// - The execution role needs permission for what the hook calls, for
     ///   example `sqs:SendMessage`.
