@@ -210,11 +210,12 @@ fn attribute_value(value: &Value, depth: usize) -> AttributeValue {
 }
 
 /// Whether the exporter writes the number with the text `text` as a number
-/// attribute.
+/// attribute. `text` is the text of a `serde_json` number, so it is a JSON
+/// number.
 ///
 /// The cases:
 ///
-/// - `text` is not a JSON number: `false`.
+/// - The exponent of `text` does not fit in an `i64`: `false`.
 /// - The number is zero: `true` when the exponent of the last digit of
 ///   `text` is in [`NUMBER_ATTRIBUTE_EXPONENT`].
 /// - Any other number: `true` when it has at most
@@ -234,32 +235,21 @@ fn is_number_attribute(text: &str) -> bool {
 }
 
 /// The number of significant digits of the JSON number `text`, and the
-/// decimal exponent that [`NUMBER_ATTRIBUTE_EXPONENT`] describes.
+/// decimal exponent that [`NUMBER_ATTRIBUTE_EXPONENT`] describes. `text` is
+/// the text of a `serde_json` number.
 ///
 /// A zero before the first non-zero digit or after the last non-zero digit
 /// is not a significant digit. So `0.00120` has 2 significant digits, and a
 /// zero has none.
 ///
-/// The result is `None` when `text` is not a JSON number, or when the
-/// exponent does not fit in an `i64`.
+/// The result is `None` when the exponent does not fit in an `i64`.
 fn decimal_shape(text: &str) -> Option<(usize, i64)> {
     let unsigned = text.strip_prefix('-').unwrap_or(text);
     let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
         None => (unsigned, 0),
     };
-    let (integer, fraction) = match mantissa.split_once('.') {
-        Some((_, "")) => return None,
-        Some(parts) => parts,
-        None => (mantissa, ""),
-    };
-    let is_digits = |part: &str| part.bytes().all(|digit| digit.is_ascii_digit());
-    // In a JSON number, the integer part is `0` or starts with another
-    // digit.
-    let has_extra_leading_zero = integer.len() > 1 && integer.starts_with('0');
-    if integer.is_empty() || has_extra_leading_zero || !is_digits(integer) || !is_digits(fraction) {
-        return None;
-    }
+    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
 
     let digits = || integer.bytes().chain(fraction.bytes());
     let digit_count = integer.len() + fraction.len();
@@ -691,16 +681,6 @@ mod tests {
             "0.0e-9223372036854775808",
         ] {
             assert!(!is_number_attribute(text), "{text}");
-        }
-    }
-
-    #[test]
-    fn a_text_that_is_not_a_json_number_is_not_a_number() {
-        for text in [
-            "", "-", "--1", "+1", ".5", "1.", "1.e5", "1e", "1e+", "e5", "1.2.3", "1e5e5", "0x10",
-            "007", "00.5", "-01", "NaN", "inf", " 1", "1 ", "١",
-        ] {
-            assert!(!is_number_attribute(text), "{text:?}");
         }
     }
 
