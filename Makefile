@@ -96,16 +96,27 @@ summary-order-consumer-test:
 	cd examples && cargo test --locked -p parallel_heterogeneous
 
 # The telemetry exporter is a separate workspace because it depends on
-# aws-sdk-cloudwatchlogs, which the SDK's dependency allowlist does not
-# include. So its tests and doc build run here, not in check-sdk.
+# AWS service clients (aws-sdk-cloudwatchlogs, aws-sdk-sqs), which the
+# SDK's dependency allowlist does not include. So its tests and doc build
+# run here, not in check-sdk.
 workspace-telemetry-exporter: telemetry-exporter-test
 #
 # Each exporter that needs a service client is behind a feature, and no
 # feature is on by default. The workspace-% rule above builds and lints
 # with no feature, so it does not compile those exporters. So the lint,
 # the tests and the doc build also run here with every feature.
+#
+# A build with every feature compiles code that only one feature enables.
+# So it passes when one exporter uses code that only another exporter's
+# feature compiles. A user who enables one feature gets a build that
+# fails. So the lint also runs once for each feature alone. Add each new
+# feature to this list.
+TELEMETRY_EXPORTER_FEATURES := cloudwatch-logs sqs
 telemetry-exporter-test:
 	cd telemetry-exporter && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+	cd telemetry-exporter && for feature in $(TELEMETRY_EXPORTER_FEATURES); do \
+		cargo clippy --workspace --all-targets --features $$feature --locked -- -D warnings || exit 1; \
+	done
 	cd telemetry-exporter && cargo test --locked
 	cd telemetry-exporter && cargo test --locked --all-features
 	cd telemetry-exporter && RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --locked

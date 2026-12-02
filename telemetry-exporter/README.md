@@ -47,23 +47,31 @@ standard output. Lambda sends standard output to the function's log group.
 | --- | --- | --- | --- |
 | `LambdaLogExporter` (default) | None | Standard output, one JSON line per record | None |
 | `CloudWatchLogsExporter` | `cloudwatch-logs` | An existing log group you choose, one stream per UTC day | `logs:CreateLogStream`, `logs:PutLogEvents` |
+| `SqsExporter` | `sqs` | An SQS queue you choose, one message per record | `sqs:SendMessage` |
 
 `CloudWatchLogsExporter` does not create the log group. Create the group
 before the function runs.
 
+`SqsExporter` writes the characters U+FFFE and U+FFFF in the message body
+as the JSON escapes `\ufffe` and `\uffff`. A JSON parser reads each escape
+as the same character. Its size limit applies to the body with those
+escapes.
+
 No cargo feature is on by default. An exporter that needs a service client
 is behind its own feature, so a build compiles only the clients of the
-exporters it enables. To use `CloudWatchLogsExporter`, enable its feature:
+exporters it enables. To use an exporter, enable its feature:
 
 ```toml
-aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["cloudwatch-logs"] }
+aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["cloudwatch-logs", "sqs"] }
 ```
 
-Both exporters write the `operationsByName` form of the record. Both
-truncate a record larger than 256,000 bytes. Truncation drops operation
-results first, then whole operations, then the input, then the output. A
-truncated record carries `truncated: true` and the counts of what it
-dropped.
+`LambdaLogExporter` and `CloudWatchLogsExporter` write the
+`operationsByName` form of the record. `SqsExporter` writes the `operations`
+array by default, and its builder's `operations_format` method changes
+that. Each exporter truncates a record larger than 256,000 bytes by
+default. Truncation drops operation results first, then whole operations,
+then the input, then the output. A truncated record carries
+`truncated: true` and the counts of what it dropped.
 
 Each size check serializes the whole record. So truncation does not check
 the size after every drop. Each phase binary searches the number of
@@ -85,6 +93,11 @@ Implement the `TelemetryExporter` trait to send records anywhere else. One
 task that the plugin factory owns makes every export and every flush, one at
 a time. So an exporter never receives two calls at once. An exporter error is
 logged as a warning. It never fails the execution.
+
+The plugin measures an exporter's size limit on the text that
+`TelemetryExporter::measured_text` returns. The default is the record's
+JSON. An exporter that sends a different text overrides the method to
+return that text.
 
 To unit test an exporter, build a record with `TelemetryRecord::new` and
 `OperationRecord::new`, then assign the fields the test needs.
@@ -125,7 +138,9 @@ let telemetry = DurableExecutionTelemetry::builder()
 ## Development
 
 The crate is its own cargo workspace. The SDK's dependency allowlist does
-not include `aws-sdk-cloudwatchlogs`, so the crate is not a member of the
-root workspace. `make workspaces WORKSPACES=telemetry-exporter` checks the
+not include the AWS service clients the exporters use
+(`aws-sdk-cloudwatchlogs`, `aws-sdk-sqs`), so the crate is not a member of
+the root workspace. `make workspaces WORKSPACES=telemetry-exporter` checks the
 formatting, builds, lints, runs the tests and builds the docs. It lints,
 tests and builds the docs twice: with no feature and with every feature.
+It also lints once for each feature alone.
