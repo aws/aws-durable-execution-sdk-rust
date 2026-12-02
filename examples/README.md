@@ -80,3 +80,9 @@ directly-invokable example and asserts the terminal states below.
   `external/invoke_target_tenant` are deployed in the same stack; callers
   reach them through the `TARGET_FUNCTION_NAME` environment variable
   (`${Target.Arn}:$LATEST`).
+- **Not deployed.** `external/step_on_pause` pauses its execution and sends
+  the execution ARN to an Amazon SQS queue. It needs a queue, the
+  `PAUSED_QUEUE_URL` environment variable, `sqs:SendMessage` and
+  `lambda:PauseDurableExecution`, and it reaches no terminal state until an
+  operator resumes it. So the family templates do not deploy it, and the
+  smoke test does not run it.

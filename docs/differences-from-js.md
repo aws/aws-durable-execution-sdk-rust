@@ -290,6 +290,14 @@ This page lists every place where the Rust SDK behaves differently from the Java
 - **Decision:** Decision (2026-11-19): keep accepting the next checkpoint after a pause.
 - **Where:** `src/step.rs`, `handle_failure` and `request_pause`.
 
+### Panic in an `on_pause` hook
+
+- **JavaScript:** An error that `onPause` throws is logged as a warning, and the invocation ends as paused.
+- **Rust:** An `Err` from `on_pause` is logged as a warning, and the invocation ends as paused. A panic in the hook ends the invocation, as a panic in a step body does. The execution stays paused.
+- **Why:** A panic is a bug, and the SDK handles a panic in user code the same way everywhere (see [Panic in user code](#panic-in-user-code)).
+- **Decision:** Same capability in Rust form.
+- **Where:** `src/step.rs`, `handle_failure` and `run_on_pause`.
+
 ### Custom subtype
 
 - **JavaScript:** Any string; an empty string selects the default, and the service rejects an invalid one.

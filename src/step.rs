@@ -272,6 +272,70 @@ impl PartialEq for StepSemantics {
     }
 }
 
+/// What the `on_pause` hook of a step receives after the SDK paused the
+/// execution. Experimental: this type may change or be removed in a
+/// future release.
+///
+/// See [`StepBuilder::on_pause`](crate::builders::StepBuilder::on_pause)
+/// for when the hook runs.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct StepPauseInfo {
+    durable_execution_arn: String,
+    step_name: Option<String>,
+    step_id: String,
+    attempt: u32,
+    error: StepError,
+}
+
+impl StepPauseInfo {
+    /// The ARN of the paused durable execution. Pass it to the Lambda
+    /// `ResumeDurableExecution` API to resume the execution.
+    pub fn durable_execution_arn(&self) -> &str {
+        &self.durable_execution_arn
+    }
+
+    /// The name of the step, or `None` for an unnamed step. The submitter
+    /// step of a `wait_for_callback` named `n` reports `n-submitter`, as
+    /// the plugin hooks do.
+    pub fn step_name(&self) -> Option<&str> {
+        self.step_name.as_deref()
+    }
+
+    /// The operation ID of the step, as the execution history shows it.
+    pub fn step_id(&self) -> &str {
+        &self.step_id
+    }
+
+    /// The 1-based number of the failed attempt that paused the execution.
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+
+    /// The error that failed the attempt, as the retry strategy saw it.
+    /// The body's error is reachable through its
+    /// [`source`](std::error::Error::source).
+    pub fn error(&self) -> &StepError {
+        &self.error
+    }
+}
+
+/// Runs the `on_pause` hook of a step after its pause was accepted. An
+/// `Err` from the hook is logged as a warning and changes nothing else:
+/// the step stays paused.
+async fn run_on_pause(hook: &crate::OnPauseHook, info: StepPauseInfo) {
+    let step_id = info.step_id.clone();
+    let label = info.step_name.clone().unwrap_or_else(|| step_id.clone());
+    let attempt = info.attempt;
+    if let Err(err) = hook(info).await {
+        tracing::warn!(
+            operation_id = %step_id,
+            "The on_pause hook of step \"{label}\" failed after attempt {attempt}: {err}. \
+             The execution stays paused."
+        );
+    }
+}
+
 /// Wire sub-type for step operations.
 pub(crate) const STEP_SUB_TYPE: &str = "Step";
 
@@ -295,6 +359,8 @@ pub(crate) struct StepExecution<O, F, S> {
     /// step of a named `wait_for_callback` reports `<name>-submitter`.
     /// `None` reports `name`.
     pub(crate) plugin_name: Option<String>,
+    /// The `on_pause` hook, run after an accepted pause. Experimental.
+    pub(crate) on_pause: Option<crate::OnPauseHook>,
     pub(crate) closure: F,
     pub(crate) _marker: std::marker::PhantomData<fn() -> O>,
 }
@@ -344,6 +410,7 @@ where
             semantics,
             sub_type,
             plugin_name,
+            on_pause,
             closure,
             _marker,
         } = self;
@@ -356,6 +423,7 @@ where
             semantics,
             sub_type,
             plugin_name,
+            on_pause,
             _marker: std::marker::PhantomData,
         };
         (core, closure)
@@ -473,6 +541,8 @@ struct StepCore<O, S> {
     sub_type: OperationSubType,
     /// The name the plugin hooks report instead of `name`, if any.
     plugin_name: Option<String>,
+    /// The `on_pause` hook, run after an accepted pause.
+    on_pause: Option<crate::OnPauseHook>,
     _marker: std::marker::PhantomData<fn() -> O>,
 }
 
@@ -711,6 +781,7 @@ where
                     self.sub_type.as_str(),
                     self.plugin_name.as_deref(),
                     self.retry_strategy.as_ref(),
+                    None,
                     interrupted_failure(),
                     attempt,
                 )
@@ -832,6 +903,7 @@ where
                     self.sub_type.as_str(),
                     self.plugin_name.as_deref(),
                     self.retry_strategy.as_ref(),
+                    self.on_pause.as_ref(),
                     (StepError::execution_failed(err), wire),
                     attempt,
                 )
@@ -1101,6 +1173,7 @@ async fn handle_failure(
     sub_type: &str,
     plugin_name: Option<&str>,
     retry_strategy: Option<&RetryStrategy>,
+    on_pause: Option<&crate::OnPauseHook>,
     (step_err, wire): (StepError, crate::error::WireError),
     attempt: u32,
 ) -> Result<RetryRecorded, OperationError> {
@@ -1169,13 +1242,35 @@ async fn handle_failure(
             // service holds the next invocation until the execution is
             // resumed. A failed or unsupported pause waits for the retry as
             // usual.
-            if pause
-                && !matches!(step_err.kind(), StepErrorKind::Interrupted)
-                && request_pause(ctx, wire_id, name, attempt).await
-            {
-                return Ok(RetryRecorded::Paused);
+            if !pause || matches!(step_err.kind(), StepErrorKind::Interrupted) {
+                return Ok(RetryRecorded::NotPaused);
             }
-            Ok(RetryRecorded::NotPaused)
+            // One activity permit covers the pause call and the `on_pause`
+            // hook, so the invocation does not suspend between them or
+            // while the hook runs.
+            let paused = ctx
+                .hold_activity(async {
+                    if !request_pause(ctx, wire_id, name, attempt).await {
+                        return false;
+                    }
+                    if let Some(hook) = on_pause {
+                        let info = StepPauseInfo {
+                            durable_execution_arn: ctx.execution_arn().to_owned(),
+                            step_name: plugin_name.or(name).map(str::to_owned),
+                            step_id: wire_id.to_owned(),
+                            attempt,
+                            error: step_err,
+                        };
+                        run_on_pause(hook, info).await;
+                    }
+                    true
+                })
+                .await;
+            Ok(if paused {
+                RetryRecorded::Paused
+            } else {
+                RetryRecorded::NotPaused
+            })
         }
         RetryDecision::Stop => {
             // Checkpoint FAIL (permanent).
@@ -1736,6 +1831,7 @@ mod tests {
             semantics: StepSemantics::default(),
             sub_type: OperationSubType::STEP,
             plugin_name: None,
+            on_pause: None,
             closure,
             _marker: std::marker::PhantomData,
         };
@@ -1797,6 +1893,7 @@ mod tests {
             semantics: StepSemantics::default(),
             sub_type: OperationSubType::STEP,
             plugin_name: None,
+            on_pause: None,
             closure,
             _marker: std::marker::PhantomData,
         };
@@ -1878,6 +1975,7 @@ mod tests {
             semantics: StepSemantics::default(),
             sub_type: OperationSubType::STEP,
             plugin_name: None,
+            on_pause: None,
             closure,
             _marker: std::marker::PhantomData,
         };
@@ -1945,6 +2043,7 @@ mod tests {
             semantics: StepSemantics::default(),
             sub_type: OperationSubType::STEP,
             plugin_name: None,
+            on_pause: None,
             closure,
             _marker: std::marker::PhantomData,
         };
@@ -1995,6 +2094,7 @@ mod tests {
             semantics: StepSemantics::default(),
             sub_type: OperationSubType::STEP,
             plugin_name: None,
+            on_pause: None,
             closure,
             _marker: std::marker::PhantomData,
         };
@@ -2688,6 +2788,7 @@ mod tests {
             semantics: StepSemantics::default(),
             sub_type: OperationSubType::new("Payment").expect("a valid subtype"),
             plugin_name: None,
+            on_pause: None,
             closure: |step_ctx: StepContext| async move {
                 if step_ctx.attempt() == 1 {
                     Err::<i32, BoxError>("transient".into())
@@ -2767,6 +2868,7 @@ mod tests {
             semantics: StepSemantics::default(),
             sub_type: OperationSubType::new("Payment").expect("a valid subtype"),
             plugin_name: None,
+            on_pause: None,
             closure: |_: StepContext| async { Ok::<i32, BoxError>(7) },
             _marker: std::marker::PhantomData,
         };
@@ -2814,6 +2916,7 @@ mod tests {
             semantics: StepSemantics::default(),
             sub_type: OperationSubType::STEP,
             plugin_name: None,
+            on_pause: None,
             closure: typed_failing_body,
             _marker: std::marker::PhantomData,
         };
@@ -2849,6 +2952,7 @@ mod tests {
             semantics: StepSemantics::default(),
             sub_type: OperationSubType::STEP,
             plugin_name: None,
+            on_pause: None,
             closure: typed_failing_body,
             _marker: std::marker::PhantomData,
         };
@@ -2888,6 +2992,7 @@ mod tests {
                 semantics: StepSemantics::default(),
                 sub_type: OperationSubType::STEP,
                 plugin_name: None,
+                on_pause: None,
                 closure: |_: StepContext| async { Err::<i32, BoxError>("boom".into()) },
                 _marker: std::marker::PhantomData,
             }
@@ -2992,6 +3097,7 @@ mod tests {
             semantics: StepSemantics::default(),
             sub_type: OperationSubType::STEP,
             plugin_name: None,
+            on_pause: None,
             closure,
             _marker: std::marker::PhantomData,
         };
@@ -3058,6 +3164,7 @@ mod tests {
             semantics: StepSemantics::default(),
             sub_type: OperationSubType::STEP,
             plugin_name: None,
+            on_pause: None,
             closure,
             _marker: std::marker::PhantomData,
         };
@@ -3108,6 +3215,7 @@ mod tests {
             semantics: StepSemantics::default(),
             sub_type: OperationSubType::STEP,
             plugin_name: None,
+            on_pause: None,
             closure,
             _marker: std::marker::PhantomData,
         };
@@ -3187,6 +3295,7 @@ mod tests {
                     semantics: StepSemantics::default(),
                     sub_type: OperationSubType::STEP,
                     plugin_name: None,
+                    on_pause: None,
                     closure,
                     _marker: std::marker::PhantomData,
                 };
@@ -3261,6 +3370,7 @@ mod tests {
             semantics: StepSemantics::AtMostOnce,
             sub_type: OperationSubType::STEP,
             plugin_name: None,
+            on_pause: None,
             closure: move |_: StepContext| {
                 executed.store(true, std::sync::atomic::Ordering::SeqCst);
                 std::future::ready(Ok::<i32, BoxError>(42))
@@ -3394,6 +3504,7 @@ mod tests {
             semantics: StepSemantics::AtMostOnce,
             sub_type: OperationSubType::STEP,
             plugin_name: None,
+            on_pause: None,
             closure: |_: StepContext| async { Err::<i32, BoxError>("boom".into()) },
             _marker: std::marker::PhantomData,
         };
@@ -3430,6 +3541,7 @@ mod tests {
             semantics: StepSemantics::AtMostOnce,
             sub_type: OperationSubType::STEP,
             plugin_name: None,
+            on_pause: None,
             closure: |_: StepContext| async { Ok::<i32, BoxError>(1) },
             _marker: std::marker::PhantomData,
         };
@@ -3526,6 +3638,7 @@ mod tests {
             semantics,
             sub_type: OperationSubType::STEP,
             plugin_name: None,
+            on_pause: None,
             closure,
             _marker: std::marker::PhantomData,
         };
@@ -5432,6 +5545,7 @@ mod pause_tests {
             STEP_SUB_TYPE,
             None,
             Some(&strategy),
+            None,
             (StepError::execution_failed(message), wire),
             1,
         );
@@ -5530,6 +5644,260 @@ mod pause_tests {
         );
         assert_eq!(client.pause_calls(), []);
         assert_eq!(messages.at(tracing::Level::WARN), Vec::<String>::new());
+    }
+
+    /// What an `on_pause` hook saw: the info fields, and the number of
+    /// pause calls the client had recorded when the hook ran.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct SeenPause {
+        arn: String,
+        step_name: Option<String>,
+        step_id: String,
+        attempt: u32,
+        error: String,
+        pauses_before: usize,
+    }
+
+    /// The list a [`recording_hook`] records into.
+    type Seen = Arc<std::sync::Mutex<Vec<SeenPause>>>;
+
+    /// A hook that records each call into the returned list, and then
+    /// returns `answer`.
+    fn recording_hook(
+        client: &Arc<InMemoryExecutionClient>,
+        answer: Result<(), &'static str>,
+    ) -> (
+        Seen,
+        impl Fn(StepPauseInfo) -> std::future::Ready<Result<(), BoxError>> + Send + Sync + 'static,
+    ) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let client = Arc::clone(client);
+        let hook = move |info: StepPauseInfo| {
+            let source = std::error::Error::source(info.error())
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            sink.lock().expect("lock").push(SeenPause {
+                arn: info.durable_execution_arn().to_owned(),
+                step_name: info.step_name().map(str::to_owned),
+                step_id: info.step_id().to_owned(),
+                attempt: info.attempt(),
+                error: source,
+                pauses_before: client.pause_calls().len(),
+            });
+            std::future::ready(answer.map_err(BoxError::from))
+        };
+        (seen, hook)
+    }
+
+    /// Drives one invocation of a step named `s` whose body always fails,
+    /// with `strategy` and the `on_pause` hook `hook`.
+    async fn drive_failing_step_with_hook<R, H, HFut>(
+        ctx: &DurableContext,
+        strategy: R,
+        hook: H,
+    ) -> InvocationOutcome
+    where
+        R: Fn(&StepError, u32) -> RetryDecision + Send + Sync + 'static,
+        H: Fn(StepPauseInfo) -> HFut + Send + Sync + 'static,
+        HFut: Future<Output = Result<(), BoxError>> + Send + 'static,
+    {
+        let step = ctx
+            .step(|_| async { Err::<u32, BoxError>("down".into()) })
+            .name("s")
+            .semantics(StepSemantics::AtMostOnce)
+            .retry_strategy(strategy)
+            .on_pause(hook);
+        let signal = Arc::clone(ctx.coordinator());
+        let ownership = Arc::clone(ctx.task_ownership());
+        crate::driver::test_support::outcome_of(ctx.clone(), ownership, signal, step).await
+    }
+
+    /// After an accepted pause, the hook runs once with the execution ARN,
+    /// the step's name and ID, the failed attempt and its error, and the
+    /// invocation ends `PENDING`.
+    #[tokio::test]
+    async fn on_pause_runs_after_an_accepted_pause() {
+        let client = pausing_client(Ok(()));
+        let ctx = context(&client, Vec::new());
+        let (seen, hook) = recording_hook(&client, Ok(()));
+        assert_eq!(
+            drive_failing_step_with_hook(&ctx, pause_on, hook).await,
+            InvocationOutcome::Pending
+        );
+        assert_eq!(
+            *seen.lock().expect("lock"),
+            [SeenPause {
+                arn: "arn:test".to_owned(),
+                step_name: Some("s".to_owned()),
+                step_id: crate::engine::compute_wire_id_public("1"),
+                attempt: 1,
+                error: "down".to_owned(),
+                pauses_before: 1,
+            }],
+            "the hook runs once, after the pause call"
+        );
+        assert_eq!(
+            actions(&client),
+            [OperationAction::Start, OperationAction::Retry]
+        );
+    }
+
+    /// The hook does not run when no pause is requested, when the strategy
+    /// stops, when the pause call fails, or when the transport cannot
+    /// pause.
+    #[tokio::test]
+    async fn on_pause_does_not_run_without_an_accepted_pause() {
+        let no_pause = |_: &StepError, _: u32| RetryDecision::retry(Duration::from_secs(1));
+        let stop = |_: &StepError, _: u32| RetryDecision::Stop;
+        let failing = || {
+            pausing_client(Err(crate::client::ExecutionClientError::new(
+                ExecutionClientErrorScope::Invocation,
+                "AccessDeniedException: not allowed",
+            )))
+        };
+        let cannot_pause = || Arc::new(InMemoryExecutionClient::new(Vec::new()));
+
+        let client = pausing_client(Ok(()));
+        let (seen, hook) = recording_hook(&client, Ok(()));
+        drive_failing_step_with_hook(&context(&client, Vec::new()), no_pause, hook).await;
+        assert_eq!(*seen.lock().expect("lock"), [], "no pause requested");
+
+        let client = pausing_client(Ok(()));
+        let (seen, hook) = recording_hook(&client, Ok(()));
+        drive_failing_step_with_hook(&context(&client, Vec::new()), stop, hook).await;
+        assert_eq!(*seen.lock().expect("lock"), [], "the strategy stops");
+
+        let client = failing();
+        let (seen, hook) = recording_hook(&client, Ok(()));
+        drive_failing_step_with_hook(&context(&client, Vec::new()), pause_on, hook).await;
+        assert_eq!(client.pause_calls().len(), 1);
+        assert_eq!(*seen.lock().expect("lock"), [], "the pause call fails");
+
+        let client = cannot_pause();
+        let (seen, hook) = recording_hook(&client, Ok(()));
+        drive_failing_step_with_hook(&context(&client, Vec::new()), pause_on, hook).await;
+        assert_eq!(
+            *seen.lock().expect("lock"),
+            [],
+            "the transport cannot pause"
+        );
+    }
+
+    /// A hook that returns `Err` logs a warning, and the invocation still
+    /// ends `PENDING` with no further attempt.
+    #[tokio::test]
+    async fn on_pause_error_warns_and_stays_paused() {
+        let (messages, _guard) = crate::driver::test_support::EventMessages::install();
+        let client = pausing_client(Ok(()));
+        let ctx = context(&client, Vec::new());
+        let (seen, hook) = recording_hook(&client, Err("queue unavailable"));
+        assert_eq!(
+            drive_failing_step_with_hook(&ctx, pause_on, hook).await,
+            InvocationOutcome::Pending
+        );
+        assert_eq!(seen.lock().expect("lock").len(), 1);
+        assert_eq!(
+            actions(&client),
+            [OperationAction::Start, OperationAction::Retry],
+            "no FAIL and no further attempt"
+        );
+        assert_eq!(
+            messages.at(tracing::Level::WARN),
+            [
+                "The on_pause hook of step \"s\" failed after attempt 1: queue unavailable. \
+              The execution stays paused."
+            ]
+        );
+    }
+
+    /// The invocation does not suspend while the hook runs, even when
+    /// another operation waits on the service.
+    #[tokio::test(start_paused = true)]
+    async fn invocation_does_not_suspend_during_on_pause() {
+        let client = pausing_client(Ok(()));
+        let ctx = context(&client, Vec::new());
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = Arc::clone(&finished);
+        let handler_ctx = ctx.clone();
+        let handler = async move {
+            let wait = handler_ctx.wait(Duration::from_secs(60)).name("w").spawn();
+            let step = handler_ctx
+                .step(|_| async { Err::<u32, BoxError>("down".into()) })
+                .name("s")
+                .semantics(StepSemantics::AtMostOnce)
+                .retry_strategy(pause_on)
+                .on_pause(move |_info| {
+                    let done = Arc::clone(&done);
+                    async move {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        done.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    }
+                })
+                .await;
+            wait.await?;
+            step
+        };
+        let signal = Arc::clone(ctx.coordinator());
+        let ownership = Arc::clone(ctx.task_ownership());
+        let outcome =
+            crate::driver::test_support::outcome_of(ctx.clone(), ownership, signal, handler).await;
+        assert_eq!(outcome, InvocationOutcome::Pending);
+        assert!(
+            finished.load(std::sync::atomic::Ordering::SeqCst),
+            "the hook finished before the invocation ended"
+        );
+    }
+
+    /// A replayed paused step, whose `RETRY` is still `PENDING`, runs no
+    /// body and no hook.
+    #[tokio::test]
+    async fn on_pause_does_not_run_on_replay() {
+        let client = pausing_client(Ok(()));
+        let ctx = context(
+            &client,
+            vec![tests::step_record(CheckpointStatus::Pending, 1, None)],
+        );
+        let (seen, hook) = recording_hook(&client, Ok(()));
+        assert_eq!(
+            drive_failing_step_with_hook(&ctx, pause_on, hook).await,
+            InvocationOutcome::Pending
+        );
+        assert_eq!(*seen.lock().expect("lock"), []);
+        assert_eq!(client.pause_calls(), []);
+    }
+
+    /// The submitter step of `wait_for_callback` runs its hook after an
+    /// accepted pause, and reports the name `<name>-submitter`.
+    #[tokio::test]
+    async fn wait_for_callback_submitter_runs_on_pause() {
+        let client = pausing_client(Ok(()));
+        let ctx = context(&client, Vec::new());
+        let (seen, hook) = recording_hook(&client, Ok(()));
+        let callback = ctx
+            .wait_for_callback::<String>(|_step_ctx, _callback_id| async {
+                Err::<(), BoxError>("down".into())
+            })
+            .name("cb")
+            .submitter_retry(pause_on)
+            .submitter_on_pause(hook);
+        let signal = Arc::clone(ctx.coordinator());
+        let ownership = Arc::clone(ctx.task_ownership());
+        let outcome =
+            crate::driver::test_support::outcome_of(ctx.clone(), ownership, signal, callback).await;
+        assert_eq!(outcome, InvocationOutcome::Pending);
+        assert_eq!(
+            *seen.lock().expect("lock"),
+            [SeenPause {
+                arn: "arn:test".to_owned(),
+                step_name: Some("cb-submitter".to_owned()),
+                step_id: crate::engine::compute_wire_id_public("1-2"),
+                attempt: 1,
+                error: "down".to_owned(),
+                pauses_before: 1,
+            }]
+        );
     }
 
     /// The token is 64 lowercase hex characters, the same for the same

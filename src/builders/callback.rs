@@ -425,6 +425,7 @@ pub struct WaitForCallbackBuilder<O, F, S = JsonSerdes> {
     heartbeat_timeout: Option<Duration>,
     submitter: F,
     submitter_retry: Option<RetryStrategy>,
+    submitter_on_pause: Option<crate::OnPauseHook>,
     serdes: S,
     _marker: PhantomData<fn() -> O>,
 }
@@ -454,6 +455,7 @@ where
             heartbeat_timeout: None,
             submitter,
             submitter_retry: None,
+            submitter_on_pause: None,
             serdes: JsonSerdes,
             _marker: PhantomData,
         }
@@ -551,6 +553,50 @@ where
         self
     }
 
+    /// Sets a hook that runs after the submitter step paused the
+    /// execution. Experimental: this method may change or be removed in a
+    /// future release.
+    ///
+    /// The submitter step pauses when its retry decision has
+    /// [`pause`](crate::RetryDecision::Retry::pause) set. The hook behaves
+    /// as a step's [`on_pause`](crate::builders::StepBuilder::on_pause)
+    /// hook, which lists when it runs. Its
+    /// [`step_name`](crate::StepPauseInfo::step_name) is `n-submitter` for
+    /// a `wait_for_callback` named `n`.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use aws_durable_execution_sdk as durable;
+    /// use std::time::Duration;
+    ///
+    /// async fn handler(
+    ///     _event: serde_json::Value,
+    ///     ctx: durable::DurableContext,
+    /// ) -> Result<String, durable::BoxError> {
+    ///     let result = ctx.wait_for_callback::<String>(
+    ///         |_step_ctx, _cb_id| async { Ok(()) }
+    ///     ).name("approval")
+    ///      .submitter_retry(|_err, _attempt| {
+    ///          durable::RetryDecision::retry(Duration::from_secs(60)).with_pause(true)
+    ///      })
+    ///      .submitter_on_pause(|info| async move {
+    ///          tracing::info!(arn = info.durable_execution_arn(), "paused");
+    ///          Ok(())
+    ///      })
+    ///      .await?;
+    ///     Ok(result)
+    /// }
+    /// ```
+    pub fn submitter_on_pause<H, HFut>(mut self, hook: H) -> Self
+    where
+        H: Fn(crate::StepPauseInfo) -> HFut + Send + Sync + 'static,
+        HFut: std::future::Future<Output = Result<(), BoxError>> + Send + 'static,
+    {
+        self.submitter_on_pause = Some(Box::new(move |info| Box::pin(hook(info))));
+        self
+    }
+
     /// Sets the maximum time to wait for the callback.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
@@ -636,6 +682,7 @@ where
             heartbeat_timeout: self.heartbeat_timeout,
             submitter: self.submitter,
             submitter_retry: self.submitter_retry,
+            submitter_on_pause: self.submitter_on_pause,
             serdes,
             _marker: PhantomData,
         }
@@ -747,6 +794,7 @@ where
             heartbeat: self.heartbeat_timeout,
             submitter: self.submitter,
             submitter_retry: self.submitter_retry,
+            submitter_on_pause: self.submitter_on_pause,
             serdes: self.serdes,
             _marker: PhantomData,
         })

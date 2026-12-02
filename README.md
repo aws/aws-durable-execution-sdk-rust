@@ -695,6 +695,68 @@ let value = ctx
 - This feature is experimental. It may change or be removed in a future
   release.
 
+##### Act on a pause with `on_pause` (experimental)
+
+After a pause, the invocation ends. So no later operation and no code after
+the step runs until the execution is resumed. `StepBuilder::on_pause` sets a
+hook that runs after the SDK paused the execution. The hook receives a
+`StepPauseInfo` with the execution ARN, the step name and ID, the number of
+the failed attempt, and its error. `WaitForCallbackBuilder::submitter_on_pause`
+sets the same hook on the submitter step of `wait_for_callback`.
+
+This step sends the execution ARN to an Amazon SQS queue that holds paused
+executions. Later, a consumer of the queue calls the Lambda
+`ResumeDurableExecution` API with that ARN:
+
+```rust ignore
+let sqs = aws_sdk_sqs::Client::new(&aws_config::load_from_env().await);
+let queue_url = std::env::var("PAUSED_QUEUE_URL")?;
+let value = ctx
+    .step(|_| async { call_partner().await })
+    .name("call-partner")
+    .retry_strategy_config(
+        RetryStrategyConfig::builder()
+            .max_attempts(20)
+            .initial_delay(Duration::from_secs(60))
+            .pause_every(5)
+            .build(),
+    )
+    .on_pause(move |info| {
+        let sqs = sqs.clone();
+        let queue_url = queue_url.clone();
+        async move {
+            sqs.send_message()
+                .queue_url(queue_url)
+                .message_body(info.durable_execution_arn())
+                .send()
+                .await?;
+            Ok(())
+        }
+    })
+    .await?;
+```
+
+- The hook runs only after the `PauseDurableExecution` call succeeded, and
+  before the invocation ends. The step awaits it, and the invocation does
+  not suspend while it runs.
+- The hook does not run when no pause is requested, when the strategy
+  returns `Stop`, when the pause call fails, or when the transport cannot
+  pause.
+- When the hook returns `Err`, the SDK logs a warning and the execution
+  stays paused. The error does not fail the step or the execution. A panic
+  in the hook ends the invocation, as a panic in a step body does, and the
+  execution stays paused.
+- The SDK does not checkpoint the hook, and the hook does not run on replay.
+  It runs at most once per pause. If the invocation crashes or times out
+  while the hook runs, the hook's work can be lost. So use the Amazon
+  EventBridge `Durable Execution Status Change` event with status `PAUSED`
+  as a backup signal.
+- The hook's time counts toward the function timeout.
+- Give the execution role permission for what the hook calls, for example
+  `sqs:SendMessage` on the queue.
+- This feature is experimental. It may change or be removed in a future
+  release.
+
 A step records the error its body returns. An unwrapped error records the
 type `Error`, because Rust erases the concrete type when the error is
 boxed. Wrap the error in `TypedError` to record a type of your choice, and

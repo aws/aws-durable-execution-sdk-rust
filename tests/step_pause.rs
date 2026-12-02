@@ -190,3 +190,58 @@ async fn paused_durable_child_stays_suspended() {
         "{message}"
     );
 }
+
+/// `on_pause` runs once after the pause, with the run's execution ARN.
+/// The run waits for `resume`, the next attempt then succeeds, and the
+/// hook does not run again on that replay.
+#[tokio::test]
+async fn on_pause_runs_once_under_the_local_runner() {
+    let arns = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let hook_arns = Arc::clone(&arns);
+    let mut run = LocalRunner::new().run(
+        move |_: serde_json::Value, ctx: DurableContext| {
+            let arns = Arc::clone(&hook_arns);
+            async move {
+                let value = ctx
+                    .step(|step_ctx| async move {
+                        if step_ctx.attempt() == 1 {
+                            return Err::<u32, BoxError>("down".into());
+                        }
+                        Ok(step_ctx.attempt())
+                    })
+                    .name("call-partner")
+                    .retry_strategy(|_err, attempt| {
+                        RetryDecision::retry(Duration::from_secs(1)).with_pause(attempt == 1)
+                    })
+                    .on_pause(move |info| {
+                        let arns = Arc::clone(&arns);
+                        async move {
+                            arns.lock()
+                                .expect("lock")
+                                .push(info.durable_execution_arn().to_owned());
+                            Ok(())
+                        }
+                    })
+                    .await?;
+                Ok::<_, BoxError>(value)
+            }
+        },
+        serde_json::json!({}),
+    );
+    assert!(
+        tokio::time::timeout(HELD, &mut run).await.is_err(),
+        "the paused run does not finish"
+    );
+    assert_eq!(arns.lock().expect("lock").len(), 1, "the hook ran once");
+
+    run.resume().await.expect("resume");
+    let result = run.await.expect("runner");
+    assert_eq!(result.status(), ExecutionStatus::Succeeded);
+    assert_eq!(result.output(), Some(&2));
+    let arns = arns.lock().expect("lock");
+    assert_eq!(arns.len(), 1, "the hook does not run on replay");
+    assert!(
+        arns.first().is_some_and(|arn| !arn.is_empty()),
+        "the hook saw the execution ARN: {arns:?}"
+    );
+}
