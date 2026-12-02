@@ -44,6 +44,7 @@
 //! | Feature | Enables |
 //! | --- | --- |
 //! | `cloudwatch-logs` | `CloudWatchLogsExporter`, which writes to a log group of your choice |
+//! | `dynamodb` | `DynamoDbExporter`, which writes each record as an item of a table |
 //! | `sqs` | `SqsExporter`, which sends each record to an SQS queue |
 
 // Compiles the README's Rust examples as doctests, so a README example that
@@ -71,6 +72,8 @@ pub use exporter::{ExportFuture, TelemetryExporter};
 #[cfg(feature = "cloudwatch-logs")]
 pub use exporters::{CloudWatchLogsExporter, CloudWatchLogsExporterBuilder};
 pub use exporters::{DEFAULT_MAX_RECORD_SIZE_BYTES, LambdaLogExporter};
+#[cfg(feature = "dynamodb")]
+pub use exporters::{DynamoDbExporter, DynamoDbExporterBuilder};
 #[cfg(feature = "sqs")]
 pub use exporters::{SqsExporter, SqsExporterBuilder};
 pub use plugin::{DurableExecutionTelemetry, DurableExecutionTelemetryBuilder};
@@ -90,6 +93,12 @@ pub use truncation::truncate_record;
 // `Client` types would not match.
 #[cfg(feature = "cloudwatch-logs")]
 pub use aws_sdk_cloudwatchlogs::Client as CloudWatchLogsClient;
+
+// `DynamoDbExporterBuilder::client` takes this type. The re-export is there
+// for the same reason as `CloudWatchLogsClient`: a caller needs no direct
+// dependency on `aws-sdk-dynamodb`, and no second version of it.
+#[cfg(feature = "dynamodb")]
+pub use aws_sdk_dynamodb::Client as DynamoDbClient;
 
 // `SqsExporterBuilder::client` takes this type, which another crate
 // defines. Without the re-export, a caller would need a direct dependency
