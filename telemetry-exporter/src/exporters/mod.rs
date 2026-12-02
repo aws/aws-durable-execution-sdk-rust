@@ -1,11 +1,18 @@
 //! The exporters this crate ships.
 
-#[cfg(any(feature = "cloudwatch-logs", feature = "dynamodb", feature = "sqs"))]
+#[cfg(any(
+    feature = "cloudwatch-logs",
+    feature = "dynamodb",
+    feature = "firehose",
+    feature = "sqs"
+))]
 mod call_error;
 #[cfg(feature = "cloudwatch-logs")]
 mod cloudwatch_logs;
 #[cfg(feature = "dynamodb")]
 mod dynamodb;
+#[cfg(feature = "firehose")]
+mod firehose;
 mod lambda_log;
 #[cfg(feature = "sqs")]
 mod sqs;
@@ -14,6 +21,8 @@ mod sqs;
 pub use cloudwatch_logs::{CloudWatchLogsExporter, CloudWatchLogsExporterBuilder};
 #[cfg(feature = "dynamodb")]
 pub use dynamodb::{DynamoDbExporter, DynamoDbExporterBuilder};
+#[cfg(feature = "firehose")]
+pub use firehose::{FirehoseExporter, FirehoseExporterBuilder};
 pub use lambda_log::LambdaLogExporter;
 #[cfg(feature = "sqs")]
 pub use sqs::{SqsExporter, SqsExporterBuilder};
