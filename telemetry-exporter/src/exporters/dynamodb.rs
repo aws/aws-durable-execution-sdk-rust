@@ -50,11 +50,13 @@ const MAX_CONTAINER_DEPTH: usize = 31;
 /// record's `emittedAt` time. If the record has a field with the name of a
 /// key attribute, the key replaces it.
 ///
-/// A number is a number attribute, with three exceptions that are string
+/// A number is a number attribute, with four exceptions that are string
 /// attributes with the number's text: a magnitude of `1e126` or more, a
-/// magnitude below `1e-130` that is not zero, and more than 38 significant
-/// digits. An array or object that is more than 31 arrays and objects deep
-/// in one attribute is a string attribute with its JSON text.
+/// magnitude below `1e-130` that is not zero, more than 38 significant
+/// digits, and a zero whose text ends at a decimal place above `1e125` or
+/// below `1e-130`, such as `0e126`. An array or object that is more than
+/// 31 arrays and objects deep in one attribute is a string attribute with
+/// its JSON text.
 ///
 /// With a sort key, each record is a new item. So the table keeps the
 /// history of an execution. Without a sort key, the table must have only
@@ -262,7 +264,7 @@ fn decimal_shape(text: &str) -> Option<(usize, i64)> {
     if leading_zeros == digit_count {
         // The number is zero. Its last digit is `fraction.len()` places
         // after the decimal point.
-        let last_digit = exponent.checked_sub(i64::try_from(fraction.len()).ok()?)?;
+        let last_digit = exponent.checked_sub(signed_len(fraction.len()))?;
         return Some((0, last_digit));
     }
     let trailing_zeros = digits().rev().take_while(|&digit| digit == b'0').count();
@@ -270,10 +272,19 @@ fn decimal_shape(text: &str) -> Option<(usize, i64)> {
     // first digit of `integer`, and that digit has the exponent
     // `integer.len() - 1` before `exponent` is added.
     let first_digit = exponent
-        .checked_add(i64::try_from(integer.len()).ok()?)?
-        .checked_sub(i64::try_from(leading_zeros).ok()?)?
+        .checked_add(signed_len(integer.len()))?
+        .checked_sub(signed_len(leading_zeros))?
         .checked_sub(1)?;
     Some((digit_count - leading_zeros - trailing_zeros, first_digit))
+}
+
+/// The count `len` of bytes in a part of a `str`, as an `i64`.
+fn signed_len(len: usize) -> i64 {
+    #[expect(
+        clippy::expect_used,
+        reason = "a str holds at most isize::MAX bytes, and isize::MAX fits in an i64"
+    )]
+    i64::try_from(len).expect("the length of a str fits in an i64")
 }
 
 impl DynamoDbExporterBuilder {
@@ -672,6 +683,8 @@ mod tests {
             "0e99999999999999999999",
             "1e9223372036854775807",
             "0.1e-9223372036854775808",
+            // The subtraction of the two leading zeros does not fit.
+            "0.01e-9223372036854775808",
             "0.0e-9223372036854775808",
         ] {
             assert!(!is_number_attribute(text), "{text}");
