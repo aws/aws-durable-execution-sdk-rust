@@ -562,7 +562,7 @@ where
     /// as a step's [`on_pause`](crate::builders::StepBuilder::on_pause)
     /// hook, which lists when it runs. Its
     /// [`step_name`](crate::StepPauseInfo::step_name) is `n-submitter` for
-    /// a `wait_for_callback` named `n`.
+    /// a `wait_for_callback` named `n`. A second call replaces the first.
     ///
     /// # Examples
     ///

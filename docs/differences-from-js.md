@@ -298,6 +298,14 @@ This page lists every place where the Rust SDK behaves differently from the Java
 - **Decision:** Same capability in Rust form.
 - **Where:** `src/step.rs`, `handle_failure` and `run_on_pause`.
 
+### `on_pause` hook and other branches
+
+- **JavaScript:** Stops accepting checkpoints in the invocation as soon as a pause request succeeds, so another branch cannot end the invocation while `onPause` runs.
+- **Rust:** Lets another running branch save the invocation's next checkpoint after the pause (see [Checkpoints after a pause](#checkpoints-after-a-pause)). The service answers it without a token, and the invocation ends at once, even while `on_pause` runs. The hook then stops before it finishes.
+- **Why:** After a tokenless answer, the SDK polls no further task in the invocation. Keeping the invocation open for the hook would change that rule for every operation. The hook already runs at most once, and the EventBridge `PAUSED` event is the documented backup signal.
+- **Decision:** Decision (2026-12-02): document the limit, and keep the invocation's end unchanged.
+- **Where:** `src/step.rs`, `handle_failure`; `src/coordinator.rs`, `InvocationCoordinator::withdraw`.
+
 ### Custom subtype
 
 - **JavaScript:** Any string; an empty string selects the default, and the service rejects an invalid one.

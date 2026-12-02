@@ -313,7 +313,13 @@ where
     ///
     /// - The hook runs only after the `PauseDurableExecution` call
     ///   succeeded, and before the invocation ends. The step awaits it, and
-    ///   the invocation does not suspend while it runs.
+    ///   the invocation does not suspend for lack of other work while it
+    ///   runs.
+    /// - Steps in other `map` or `parallel` branches keep running after the
+    ///   pause. The service answers the next checkpoint of the invocation
+    ///   without a checkpoint token, and the invocation then ends at once.
+    ///   When that happens while the hook runs, the hook stops before it
+    ///   finishes.
     /// - The hook does not run when the decision does not ask to pause,
     ///   when the decision is [`Stop`](crate::RetryDecision::Stop), when the
     ///   pause call fails, or when the transport cannot pause.
@@ -322,8 +328,9 @@ where
     ///   execution. A panic in the hook ends the invocation, as a panic in
     ///   the step body does, and the execution stays paused.
     /// - The SDK does not checkpoint the hook, and the hook does not run on
-    ///   replay. It runs at most once per pause. If the invocation crashes
-    ///   or times out while the hook runs, the hook's work can be lost. Use
+    ///   replay. It runs at most once per pause. If the invocation crashes,
+    ///   times out or ends as above while the hook runs, the hook's work can
+    ///   be lost. Use
     ///   the Amazon `EventBridge` `Durable Execution Status Change` event with
     ///   status `PAUSED` as a backup signal.
     /// - The hook's time counts toward the function timeout.

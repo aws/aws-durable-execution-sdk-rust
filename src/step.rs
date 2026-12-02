@@ -1246,8 +1246,10 @@ async fn handle_failure(
                 return Ok(RetryRecorded::NotPaused);
             }
             // One activity permit covers the pause call and the `on_pause`
-            // hook, so the invocation does not suspend between them or
-            // while the hook runs.
+            // hook, so the invocation does not suspend for lack of work
+            // between them or while the hook runs. Another branch's
+            // checkpoint after the pause is answered without a token, and
+            // that answer ends the invocation even while the hook runs.
             let paused = ctx
                 .hold_activity(async {
                     if !request_pause(ctx, wire_id, name, attempt).await {
