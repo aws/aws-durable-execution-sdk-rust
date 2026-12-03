@@ -295,16 +295,8 @@ This page lists every place where the Rust SDK behaves differently from the Java
 - **JavaScript:** An error that `onPause` throws is logged as a warning, and the invocation ends as paused.
 - **Rust:** An `Err` from `on_pause` is logged as a warning, and the invocation ends as paused. A panic in the hook ends the invocation, as a panic in a step body does. The execution stays paused.
 - **Why:** A panic is a bug, and the SDK handles a panic in user code the same way everywhere (see [Panic in user code](#panic-in-user-code)).
-- **Decision:** Same capability in Rust form.
+- **Decision:** Decision (2026-12-02): keep the panic behavior and document it as a difference.
 - **Where:** `src/step.rs`, `handle_failure` and `run_on_pause`.
-
-### `on_pause` hook and other branches
-
-- **JavaScript:** Stops accepting checkpoints in the invocation as soon as a pause request succeeds, so another branch cannot end the invocation while `onPause` runs.
-- **Rust:** Lets another running branch save the invocation's next checkpoint after the pause (see [Checkpoints after a pause](#checkpoints-after-a-pause)). The service answers it without a token, and the invocation ends at once, even while `on_pause` runs. The hook then stops before it finishes.
-- **Why:** After a tokenless answer, the SDK polls no further task in the invocation. Keeping the invocation open for the hook would change that rule for every operation. The hook already runs at most once, and the EventBridge `PAUSED` event is the documented backup signal.
-- **Decision:** Decision (2026-12-02): document the limit, and keep the invocation's end unchanged.
-- **Where:** `src/step.rs`, `handle_failure`; `src/coordinator.rs`, `InvocationCoordinator::withdraw`.
 
 ### Custom subtype
 
