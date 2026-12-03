@@ -3,7 +3,8 @@
 
 use aws_durable_execution_sdk as durable;
 use aws_durable_execution_sdk_telemetry_exporter::{
-    CloudWatchLogsExporter, DurableExecutionTelemetry, EmitMode, OperationDetail,
+    CloudWatchLogsExporter, ContentConfig, ContentSetting, DurableExecutionTelemetry, EmitMode,
+    OperationDetail,
 };
 use durable::RetryDecision;
 use serde_json::Value;
@@ -30,11 +31,15 @@ async fn main() -> Result<(), lambda_runtime::Error> {
     lambda_runtime::tracing::init_default_subscriber();
     // The template sets the variable to the log group that the suite reads.
     let log_group = std::env::var("TELEMETRY_LOG_GROUP_NAME")?;
+    let content = ContentConfig::new()
+        .input(ContentSetting::Include)
+        .output(ContentSetting::Include);
     let telemetry = DurableExecutionTelemetry::builder()
         .exporter(CloudWatchLogsExporter::builder(log_group).build())
         .emit_mode(EmitMode::OnComplete)
         .operation_detail(OperationDetail::TopLevel)
         .sampling_rate(1.0)
+        .content(content)
         .build();
     let options = durable::Options::builder().plugin(telemetry).build()?;
     durable::run_with_options(handler, options).await

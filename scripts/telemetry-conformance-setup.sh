@@ -8,12 +8,14 @@
 #
 # The CodeBuild runner image has no rustup. So the script installs the
 # rustup-init that .github/actions/ensure-rustup pins, when rustup is missing.
-# It then installs the stable toolchain and the cargo-lambda version that
-# conformance-tests.yml installs.
+# It then installs the stable toolchain and cargo-lambda.
+#
+# scripts/tools.sh holds the cargo-lambda pin. This script is a shell script,
+# so it reads CARGO_LAMBDA_VERSION from that file and keeps no second copy.
 
 RUSTUP_INIT_VERSION=1.29.1
 RUSTUP_INIT_SHA256=dda7234360b7f578ca8b0ddcb80145646fa61a67c1720a5abc7051b35c9fcb71
-CARGO_LAMBDA_VERSION=1.8.6
+. "$SDK_CHECKOUT/scripts/tools.sh"
 
 if ! command -v rustup > /dev/null 2>&1; then
     if [ "$(uname -m)" != "x86_64" ]; then
