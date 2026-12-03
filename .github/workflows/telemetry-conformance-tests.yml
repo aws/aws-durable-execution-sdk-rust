@@ -56,11 +56,11 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    # The pinned SHA also selects the runner and telemetry extension that the
-    # shared workflow installs. At that commit the suite has the requirements
-    # telemetry-1 to telemetry-4, which match the handlers in
-    # conformance/telemetry/. Advance the pin when this repository adds
-    # handlers for later requirements.
+    # The shared workflow checks out the conformance repository at this
+    # SHA, unless conformance_test_ref names another revision. So the pin
+    # selects the workflow steps, the runner and the requirements together.
+    # Advance the pin in the same change that adds the handlers for the
+    # requirements the new revision has.
     uses: aws/aws-durable-execution-conformance-tests/.github/workflows/telemetry-suite.yml@db296f5bc6b8b7d5b05071b3a34f453897fdb96d
     with:
       language: rust
