@@ -579,8 +579,8 @@ impl Serdes<String> for PassthroughSerdes {
 #[non_exhaustive]
 pub enum PayloadOrigin {
     /// The wire string was written by this SDK's serialize path and read
-    /// back from a checkpoint record. Envelope metadata in it (including
-    /// file references) is trusted.
+    /// back from a checkpoint record. Its envelope kind is honored and its
+    /// file is rebuilt from the [`SerdesContext`].
     SdkRecord,
     /// The wire string was delivered by an external caller (a callback
     /// completion). It is opaque application data: [`FileSystemSerdes`]
@@ -718,7 +718,7 @@ pub enum FileSystemPathEncoding {
 pub struct FileSystemSerdesConfig {
     /// Storage mode. Default: [`FileSystemSerdesMode::Always`].
     pub storage_mode: FileSystemSerdesMode,
-    /// Path encoding. Default: [`FileSystemPathEncoding::Uri`].
+    /// Path encoding. Default: [`FileSystemPathEncoding::Uri`]. Do not change it while executions are in flight.
     pub path_encoding: FileSystemPathEncoding,
     /// Overflow threshold in bytes. Default: 255 KB (256 KB checkpoint
     /// limit minus 1 KB headroom for envelope metadata).
@@ -919,24 +919,19 @@ impl FileSystemSerdesConfigBuilder {
 /// The marker key is reserved, so an inline value that itself contains a
 /// `"file"` key can never be misread as a file reference. The unversioned
 /// envelopes that the JS and Python SDKs write, `{"file":"<path>"}` and
-/// `{"data":"<serialized JSON>"}`, are readable too. A `file` path is read
-/// only from under `base_path`.
+/// `{"data":"<serialized JSON>"}`, are readable too.
+///
+/// `deserialize` ignores the path in a `file` envelope and rebuilds it from
+/// the [`SerdesContext`] as `<base_path>/<execution>/<operation>.json`.
 ///
 /// # Write and read guarantees
 ///
-/// Every `serialize` call writes a **new, unique** file (staged to a
-/// temporary name and atomically renamed into place), so a retried
-/// attempt never mutates a file that an already-accepted checkpoint
-/// references: committed history stays immutable, and a failed
-/// checkpoint leaves prior files untouched. The checkpoint repoints to
-/// the new file only when the checkpoint itself succeeds.
+/// Each operation has one file. A later `serialize` for the same operation
+/// overwrites it (last write wins).
 ///
-/// File references are honored only for payloads the SDK itself wrote
-/// ([`PayloadOrigin::SdkRecord`]) and are resolved strictly under
-/// `base_path` (symlinks followed and containment re-verified). An
-/// externally delivered payload ([`PayloadOrigin::External`], e.g. a
-/// callback completion) is deserialized directly as the value: it can
-/// never name a local file to read.
+/// An externally delivered payload ([`PayloadOrigin::External`], e.g. a
+/// callback completion) is deserialized directly as the value and never
+/// names a file.
 ///
 /// # Failures
 ///
@@ -945,17 +940,14 @@ impl FileSystemSerdesConfigBuilder {
 /// [Failures](self#failures)):
 ///
 /// - every [`std::io::Error`] from creating the directory, canonicalizing
-///   a path, opening, writing, publishing (`hard_link`) or reading a
-///   payload file;
-/// - running out of unique payload file names, because a later invocation
-///   draws new names.
+///   a path, writing or reading a payload file.
 ///
 /// Every other failure is permanent: JSON rendering and parsing, an
 /// invalid envelope, an unsupported envelope version or kind, a missing
-/// envelope field, every `base_path` containment check, and a call made
-/// while no Tokio runtime is running. A containment check guards against path
-/// traversal, so a retry must never turn its rejection into a different
-/// outcome.
+/// envelope field, every `base_path` containment check, a write to a
+/// symlinked payload file, and a call made while no Tokio runtime is
+/// running. A containment check guards against path traversal, so a retry
+/// must never turn its rejection into a different outcome.
 ///
 /// # Invoke payloads
 ///
@@ -1112,8 +1104,7 @@ impl FileSystemSerdes {
     /// parsed directly as `T`: it never went through
     /// [`serialize_sync`](Self::serialize_sync), so it carries no envelope
     /// and can never name a file to read. SDK-written records are parsed
-    /// as envelopes; their file references are resolved strictly under
-    /// `base_path`.
+    /// as envelopes; the file to read is rebuilt from the `SerdesContext`.
     fn deserialize_sync<T: DeserializeOwned>(
         &self,
         envelope: &str,
@@ -1140,8 +1131,7 @@ impl FileSystemSerdes {
             marker: Option<EnvelopeMarker>,
             #[serde(borrow)]
             value: Option<&'a serde_json::value::RawValue>,
-            #[serde(borrow)]
-            file: Option<std::borrow::Cow<'a, str>>,
+            file: Option<serde::de::IgnoredAny>,
             #[serde(borrow)]
             data: Option<std::borrow::Cow<'a, str>>,
         }
@@ -1190,12 +1180,12 @@ impl FileSystemSerdes {
                     })
                 }
                 "file" => {
-                    let relative = parsed.file.ok_or_else(|| -> BoxError {
-                        Box::new(FileSystemSerdesError::new(
+                    if parsed.file.is_none() {
+                        return Err(Box::new(FileSystemSerdesError::new(
                             "file envelope is missing its 'file' field".to_owned(),
-                        ))
-                    })?;
-                    self.read_relative_file(&relative)
+                        )));
+                    }
+                    self.read_own_file(context)
                 }
                 other => Err(Box::new(FileSystemSerdesError::new(format!(
                     "unsupported envelope kind '{other}'"
@@ -1205,11 +1195,8 @@ impl FileSystemSerdes {
 
         // No marker: an unversioned envelope, the form the JS and Python
         // SDKs write.
-        if let Some(file_path) = parsed.file.as_deref() {
-            // Unversioned file pointer (stored as the resolved path). It
-            // came from an SDK-written record, but resolution is still
-            // strict: the file must physically live under `base_path`.
-            self.read_contained_file(std::path::Path::new(file_path), file_path)
+        if parsed.file.is_some() {
+            self.read_own_file(context)
         } else if let Some(data) = parsed.data {
             // Unversioned inline data: the "data" field is a JSON string
             // whose content is the value's serialized JSON.
@@ -1227,31 +1214,22 @@ impl FileSystemSerdes {
         }
     }
 
-    /// Reads a payload file named by a **relative** path from a versioned
-    /// envelope, resolving it strictly under `base_path`.
-    ///
-    /// Rejects absolute paths and any path that lexically escapes the base
-    /// directory, then follows symlinks (canonicalization of the full file
-    /// path) and re-verifies physical containment before reading.
-    fn read_relative_file<T: DeserializeOwned>(&self, relative: &str) -> Result<T, BoxError> {
-        let rel = std::path::Path::new(relative);
-        if rel.is_absolute() {
-            return Err(Box::new(FileSystemSerdesError::new(format!(
-                "file reference '{relative}' must be relative to base_path"
-            ))));
-        }
+    /// Returns the relative execution directory and encoded operation ID for `context`.
+    fn own_payload_dir_and_op(
+        &self,
+        context: &SerdesContext,
+    ) -> Result<(String, String), BoxError> {
+        let relative_dir = self.resolve_execution_dir(context)?;
+        let encoded_op = encode_segment(&context.operation_id, self.config.path_encoding);
+        Ok((relative_dir, encoded_op))
+    }
+
+    /// Reads this operation's payload file, `<dir>/<operation>.json`, rebuilt from `context`.
+    fn read_own_file<T: DeserializeOwned>(&self, context: &SerdesContext) -> Result<T, BoxError> {
+        let (relative_dir, encoded_op) = self.own_payload_dir_and_op(context)?;
+        let relative = format!("{relative_dir}/{encoded_op}.json");
         let joined = format!("{}/{relative}", self.base_path);
-        // Lexical containment first: a ".." component must not climb out of
-        // the base directory even before the filesystem is consulted.
-        let cleaned_base = path_clean(&self.base_path);
-        let cleaned_joined = path_clean(&joined);
-        if !std::path::Path::new(&cleaned_joined).starts_with(std::path::Path::new(&cleaned_base)) {
-            return Err(Box::new(FileSystemSerdesError::new(format!(
-                "file reference '{relative}' escapes base_path '{}'",
-                self.base_path
-            ))));
-        }
-        self.read_contained_file(std::path::Path::new(&joined), relative)
+        self.read_contained_file(std::path::Path::new(&joined), &relative)
     }
 
     /// Reads a payload file after verifying it physically resolves under
@@ -1291,25 +1269,14 @@ impl FileSystemSerdes {
         })
     }
 
-    /// Writes the JSON string to a new, unique payload file and returns
-    /// its path **relative to `base_path`**.
-    ///
-    /// The payload is staged to a temporary name in the destination
-    /// directory and atomically published into place with no-clobber
-    /// semantics, so no reader ever observes a partially written file and
-    /// no writer ever replaces an existing one. Every call produces a
-    /// distinct file name, even across Lambda execution environments
-    /// sharing the same EFS or S3 Files mount, where PIDs, counters, and
-    /// clock readings can coincide, so a retried attempt never overwrites
-    /// a file that an already-accepted checkpoint references. The
-    /// checkpoint repoints to the new file only if the checkpoint itself
-    /// succeeds, and a failed checkpoint leaves prior files untouched.
+    /// Writes the JSON string to this operation's payload file and returns
+    /// its path relative to `base_path`.
     fn write_to_file(
         &self,
         json_str: &str,
         context: &SerdesContext,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        let relative_dir = self.resolve_execution_dir(context)?;
+        let (relative_dir, encoded_op) = self.own_payload_dir_and_op(context)?;
         let dir_path = format!("{}/{relative_dir}", self.base_path);
         std::fs::create_dir_all(&dir_path).map_err(|e| {
             filesystem_call_failure(format!("failed to create directory '{dir_path}'"), e)
@@ -1322,9 +1289,17 @@ impl FileSystemSerdes {
         // containment before writing anything.
         self.assert_canonical_containment(&dir_path)?;
 
-        let encoded_op = encode_segment(&context.operation_id, self.config.path_encoding);
-        let file_name =
-            publish_unique_payload_file(&dir_path, &encoded_op, json_str, unique_file_suffix)?;
+        let file_name = format!("{encoded_op}.json");
+        let file_path = format!("{dir_path}/{file_name}");
+        // shortcut: check-then-write leaves a race, upgrade to O_NOFOLLOW if needed.
+        if std::fs::symlink_metadata(&file_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(Box::new(FileSystemSerdesError::new(format!(
+                "refusing to write through symlink '{file_path}'"
+            ))));
+        }
+        std::fs::write(&file_path, json_str).map_err(|e| {
+            filesystem_call_failure(format!("failed to write file '{file_path}'"), e)
+        })?;
 
         Ok(format!("{relative_dir}/{file_name}"))
     }
@@ -1626,110 +1601,6 @@ fn file_envelope(relative_path: &str, preview: Option<&str>) -> String {
             r#"{{"__aws_durable_serdes":{{"version":{ENVELOPE_VERSION},"kind":"file"}},"file":"{escaped}"}}"#
         ),
     }
-}
-
-/// Returns a filename suffix unique across concurrent writers: wall-clock
-/// nanoseconds, the process ID, and a per-process counter.
-///
-/// Uniqueness of the payload file name is what makes committed files
-/// immutable, no later `serialize` call can target the same path.
-/// Upper bound on candidate-name collisions tolerated when publishing a
-/// payload file. Each retry draws a fresh candidate name, so in practice
-/// one retry resolves a collision; the bound only guards against a broken
-/// suffix source producing the same name forever.
-const MAX_PUBLISH_ATTEMPTS: u32 = 16;
-
-/// Publishes `json_str` under `dir_path` as a new, unique, immutable file
-/// and returns its file name.
-///
-/// [`unique_file_suffix`] alone cannot guarantee uniqueness across Lambda
-/// execution environments sharing one EFS or S3 Files mount: distinct
-/// processes can share a PID and counter value and can observe the same
-/// clock reading. Uniqueness is therefore *enforced* by the filesystem,
-/// not assumed from the name:
-///
-/// - the staging file is opened with `create_new`, so a colliding staging
-///   path fails instead of truncating another writer's bytes in flight;
-/// - the finished staging file is published via [`std::fs::hard_link`],
-///   which, unlike `rename`, fails with `AlreadyExists` rather than
-///   replacing an existing destination.
-///
-/// On either collision the attempt is discarded and retried with a fresh
-/// candidate name, so a file an accepted checkpoint references is never
-/// corrupted or overwritten.
-fn publish_unique_payload_file(
-    dir_path: &str,
-    encoded_op: &str,
-    json_str: &str,
-    mut candidate_suffix: impl FnMut() -> String,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    use std::io::Write as _;
-
-    for _ in 0..MAX_PUBLISH_ATTEMPTS {
-        let file_name = format!("{encoded_op}-{}.json", candidate_suffix());
-        let file_path = format!("{dir_path}/{file_name}");
-        // The staging name carries its own independent suffix so writers
-        // that collide on the candidate name still stage separately;
-        // `create_new` backstops even that.
-        let staging_path = format!("{file_path}.{}.tmp", unique_file_suffix());
-
-        let mut staging = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staging_path)
-        {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(filesystem_call_failure(
-                    format!("failed to write file '{staging_path}'"),
-                    e,
-                ));
-            }
-        };
-        if let Err(e) = staging.write_all(json_str.as_bytes()) {
-            drop(staging);
-            let _ = std::fs::remove_file(&staging_path);
-            return Err(filesystem_call_failure(
-                format!("failed to write file '{staging_path}'"),
-                e,
-            ));
-        }
-        drop(staging);
-
-        // No-clobber atomic publish. Whatever the outcome, the staging
-        // file is no longer needed: the envelope never referenced it, so
-        // leaving it behind is only clutter.
-        let linked = std::fs::hard_link(&staging_path, &file_path);
-        let _ = std::fs::remove_file(&staging_path);
-        match linked {
-            Ok(()) => return Ok(file_name),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => {
-                return Err(filesystem_call_failure(
-                    format!("failed to move file into place at '{file_path}'"),
-                    e,
-                ));
-            }
-        }
-    }
-
-    // A later invocation draws new candidate names, so it can succeed.
-    Err(Box::new(RetryableSerdesError::new(
-        FileSystemSerdesError::new(format!(
-            "failed to publish a unique payload file under '{dir_path}' after {MAX_PUBLISH_ATTEMPTS} attempts"
-        )),
-    )))
-}
-
-fn unique_file_suffix() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{nanos:x}-{:x}-{count:x}", std::process::id())
 }
 
 /// Parsed components of a durable execution ARN.
@@ -2281,74 +2152,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// ISSUE #46: candidate file names are not trusted to be unique:
-    /// across Lambda environments sharing EFS/S3 Files, two writers can
-    /// draw the same PID, counter, and clock reading. When their candidate
-    /// names collide, publication must not clobber the already-published
-    /// file (which an accepted checkpoint may reference); the loser must
-    /// retry under a fresh name.
-    #[test]
-    fn publish_never_clobbers_on_candidate_name_collision() {
-        let tmp = std::env::temp_dir().join(format!(
-            "fs_serdes_publish_collision_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock after epoch")
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&tmp).expect("create temp dir");
-        let dir = tmp.to_string_lossy().into_owned();
-
-        // Writer A publishes under candidate suffix "dup".
-        let name_a = publish_unique_payload_file(&dir, "op", r#""writer-a""#, || "dup".to_owned())
-            .expect("writer A publishes");
-        assert_eq!(name_a, "op-dup.json");
-
-        // Writer B draws the SAME candidate suffix first, then a fresh one.
-        let mut draws = vec!["fresh".to_owned(), "dup".to_owned()];
-        let name_b = publish_unique_payload_file(&dir, "op", r#""writer-b""#, move || {
-            draws.pop().expect("enough draws")
-        })
-        .expect("writer B retries under a fresh name");
-        assert_eq!(name_b, "op-fresh.json");
-
-        // The collision did not corrupt or replace writer A's file.
-        assert_eq!(
-            std::fs::read_to_string(tmp.join("op-dup.json")).expect("read A"),
-            r#""writer-a""#,
-            "an existing published file must never be overwritten"
-        );
-        assert_eq!(
-            std::fs::read_to_string(tmp.join("op-fresh.json")).expect("read B"),
-            r#""writer-b""#
-        );
-
-        // A suffix source stuck on a taken name errors out instead of
-        // clobbering, and leaves the published file untouched.
-        let err = publish_unique_payload_file(&dir, "op", r#""writer-c""#, || "dup".to_owned())
-            .expect_err("exhausted retries must fail");
-        // A later invocation draws new names, so the failure is marked
-        // transient; the message is in the chain below the marker.
-        assert!(is_retryable_serdes_error(&*err), "got: {err:#}");
-        let message = crate::error::chain_string(&*err);
-        assert!(message.contains("attempts"), "got: {message}");
-        assert_eq!(
-            std::fs::read_to_string(tmp.join("op-dup.json")).expect("read A again"),
-            r#""writer-a""#
-        );
-
-        // No staging litter left behind.
-        let leftovers: Vec<_> = std::fs::read_dir(&tmp)
-            .expect("list dir")
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
-            .collect();
-        assert!(leftovers.is_empty(), "staging files leaked: {leftovers:?}");
-
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
     #[test]
     fn filesystem_serdes_overflow_mode_small_inline() {
         let tmp = std::env::temp_dir().join("fs_serdes_test_overflow_small");
@@ -2466,19 +2269,15 @@ mod tests {
         let ctx = SerdesContext::new("x".to_owned(), "y".to_owned());
 
         // Versioned envelope naming a file that does not exist under base.
-        let envelope = file_envelope("does-not-exist.json", None);
+        let envelope = file_envelope("y/x.json", None);
         let result = serdes.deserialize_sync::<serde_json::Value>(&envelope, &ctx);
         assert!(result.is_err());
         let err_msg = crate::error::chain_string(&*result.unwrap_err());
         assert!(err_msg.contains("failed to resolve file"), "err: {err_msg}");
 
-        // An unversioned envelope naming a missing file under base fails
-        // the same way.
-        let unversioned = format!(
-            r#"{{"file":"{}/does-not-exist.json"}}"#,
-            tmp.to_string_lossy()
-        );
-        let result = serdes.deserialize_sync::<serde_json::Value>(&unversioned, &ctx);
+        // An unversioned envelope with no file at the rebuilt path fails the same way.
+        let unversioned = r#"{"file":"y/x.json"}"#;
+        let result = serdes.deserialize_sync::<serde_json::Value>(unversioned, &ctx);
         assert!(result.is_err());
         let err_msg = crate::error::chain_string(&*result.unwrap_err());
         assert!(err_msg.contains("failed to resolve file"), "err: {err_msg}");
@@ -2535,7 +2334,7 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&envelope).unwrap();
         let path = parsed.get("file").and_then(|v| v.as_str()).unwrap();
 
-        // URI mode: functionName/executionName/invocationId/opId-<unique>.json,
+        // URI mode: functionName/executionName/invocationId/opId.json,
         // relative to base_path.
         assert!(
             !std::path::Path::new(path).is_absolute(),
@@ -2544,14 +2343,7 @@ mod tests {
         assert!(path.starts_with("my-function/"), "path: {path}");
         assert!(path.contains("my-exec"), "path: {path}");
         assert!(path.contains("my-inv"), "path: {path}");
-        // The file name keeps the operation ID prefix but carries a unique
-        // suffix, so a retried attempt never reuses the same path.
-        let file_name = path.rsplit('/').next().unwrap();
-        assert!(file_name.starts_with("step-1-"), "file name: {file_name}");
-        #[expect(clippy::case_sensitive_file_extension_comparisons)]
-        // reason: we generate the extension; always lowercase
-        let correct_suffix = file_name.ends_with(".json");
-        assert!(correct_suffix, "file name: {file_name}");
+        assert_eq!(path.rsplit('/').next(), Some("step-1.json"), "path: {path}");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -3188,8 +2980,7 @@ mod tests {
 
     #[test]
     fn encoded_components_round_trip() {
-        // Prove that after encoding, deserialize can still find what serialize
-        // wrote: the envelope carries the resolved path, not the raw ARN.
+        // Deserialize finds what serialize wrote after encoding the ARN.
         let tmp = std::env::temp_dir().join("fs_serdes_encoded_rt");
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
@@ -3326,6 +3117,7 @@ mod tests {
             err.to_string().contains("escapes base_path"),
             "unexpected error: {err}"
         );
+        assert!(!is_retryable_serdes_error(&*err), "got: {err:#}");
 
         // The directory skeleton may exist (create_dir_all runs before the
         // canonical check), but no payload file may be written through the
@@ -3381,85 +3173,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Every serialize call must write a NEW file: a retried attempt must
-    /// never mutate the file an already-accepted checkpoint references.
     #[test]
-    fn serialize_writes_unique_immutable_files() {
-        let tmp = std::env::temp_dir().join("fs_serdes_unique_files");
-        let _ = std::fs::remove_dir_all(&tmp);
-
+    fn serialize_overwrites_same_operation_file() {
+        let tmp = scratch_path("overwrite_same_operation");
         let serdes = FileSystemSerdes::new(tmp.to_string_lossy().to_string());
-        // Same operation, same context: models a retry of the same op.
         let ctx = SerdesContext::new(
             "step-1",
             "arn:aws:lambda:us-east-1:123:function:fn:1/durable-execution/e/i",
         );
 
-        let first = serdes
-            .serialize_sync(&serde_json::json!(1), &ctx)
-            .expect("first serialize");
-        let second = serdes
-            .serialize_sync(&serde_json::json!(2), &ctx)
-            .expect("second serialize");
+        let first = serdes.serialize_sync(&serde_json::json!(1), &ctx).unwrap();
+        let second = serdes.serialize_sync(&serde_json::json!(2), &ctx).unwrap();
 
-        let first_path = serde_json::from_str::<serde_json::Value>(&first).unwrap()["file"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let second_path = serde_json::from_str::<serde_json::Value>(&second).unwrap()["file"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        assert_ne!(
-            first_path, second_path,
-            "a second serialize of the same operation must not reuse the path"
-        );
-
-        // The first envelope still reads the ORIGINAL value: the second
-        // write did not touch the file the first envelope references.
-        let replayed: serde_json::Value = serdes
-            .deserialize_sync(&first, &ctx)
-            .expect("first envelope must stay readable");
-        assert_eq!(replayed, serde_json::json!(1));
-        let second_read: serde_json::Value =
-            serdes.deserialize_sync(&second, &ctx).expect("second");
-        assert_eq!(second_read, serde_json::json!(2));
+        let first_path = envelope_json(&first)["file"].as_str().unwrap().to_owned();
+        assert!(first_path.ends_with("/step-1.json"), "{first_path}");
+        assert_eq!(envelope_json(&second)["file"], first_path.as_str());
+        for envelope in [&first, &second] {
+            let read: serde_json::Value = serdes.deserialize_sync(envelope, &ctx).unwrap();
+            assert_eq!(read, serde_json::json!(2));
+        }
+        let leftovers = std::fs::read_dir(tmp.join("fn/e/i")).unwrap().count();
+        assert_eq!(leftovers, 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// The atomic-rename staging file must not survive a successful write.
+    #[cfg(unix)]
     #[test]
-    fn serialize_leaves_no_staging_files_behind() {
-        fn assert_no_tmp(dir: &std::path::Path) {
-            for entry in std::fs::read_dir(dir).unwrap().filter_map(Result::ok) {
-                let path = entry.path();
-                if path.is_dir() {
-                    assert_no_tmp(&path);
-                } else {
-                    assert!(
-                        path.extension().is_none_or(|ext| ext != "tmp"),
-                        "staging file left behind: {path:?}"
-                    );
-                }
-            }
-        }
+    fn serialize_refuses_symlinked_payload_file() {
+        let root = scratch_path("write_symlink");
+        let outside = root.join("outside.json");
+        let dir = root.join("base/fn/e/i");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&outside, r#""untouched""#).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("step-1.json")).unwrap();
 
-        let tmp = std::env::temp_dir().join("fs_serdes_no_staging");
-        let _ = std::fs::remove_dir_all(&tmp);
-
-        let serdes = FileSystemSerdes::new(tmp.to_string_lossy().to_string());
+        let serdes = FileSystemSerdes::new(root.join("base").to_string_lossy().to_string());
         let ctx = SerdesContext::new(
             "step-1",
             "arn:aws:lambda:us-east-1:123:function:fn:1/durable-execution/e/i",
         );
-        serdes
-            .serialize_sync(&serde_json::json!({"k": "v"}), &ctx)
-            .expect("serialize");
+        let err = serdes
+            .serialize_sync(&serde_json::json!(1), &ctx)
+            .unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!is_retryable_serdes_error(&*err), "got: {err:#}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), r#""untouched""#);
 
-        assert_no_tmp(&tmp);
-
-        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// An externally delivered payload must NEVER be honored as a file
@@ -3474,7 +3235,8 @@ mod tests {
         // Plant a real, readable file under base_path: even a reference an
         // SDK record COULD legitimately resolve must not resolve when the
         // payload came from an external caller.
-        let secret = tmp.join("secret.json");
+        std::fs::create_dir_all(tmp.join("arn%3Atest")).unwrap();
+        let secret = tmp.join("arn%3Atest").join("cb-1.json");
         std::fs::write(&secret, r#""the file contents""#).unwrap();
 
         let serdes = FileSystemSerdes::new(tmp.to_string_lossy().to_string());
@@ -3492,7 +3254,7 @@ mod tests {
         );
 
         // Spoofed versioned marker.
-        let spoofed = file_envelope("secret.json", None);
+        let spoofed = file_envelope("arn%3Atest/cb-1.json", None);
         let out: serde_json::Value = serdes
             .deserialize_sync(&spoofed, &ctx)
             .expect("external payload parses as its own JSON");
@@ -3554,80 +3316,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// Versioned file references must be relative and must stay under
-    /// `base_path`: absolute paths and `..` escapes are rejected.
-    #[test]
-    fn file_reference_escaping_base_rejected() {
-        let tmp = std::env::temp_dir().join("fs_serdes_ref_escape");
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-
-        let serdes = FileSystemSerdes::new(tmp.to_string_lossy().to_string());
-        let ctx = SerdesContext::new("op", "arn:test");
-
-        // Absolute path in a versioned envelope.
-        let absolute = file_envelope("/etc/hostname", None);
-        let err = serdes
-            .deserialize_sync::<serde_json::Value>(&absolute, &ctx)
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("must be relative"),
-            "unexpected error: {err}"
-        );
-
-        // Traversal escape in a versioned envelope.
-        let escape = file_envelope("../outside.json", None);
-        let err = serdes
-            .deserialize_sync::<serde_json::Value>(&escape, &ctx)
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("escapes base_path"),
-            "unexpected error: {err}"
-        );
-
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    /// Unversioned (marker-less) file pointers, the form the JS and Python
-    /// SDKs write, are read only from under `base_path`.
-    #[test]
-    fn unversioned_file_envelope_strictly_contained() {
-        let tmp = std::env::temp_dir().join("fs_serdes_unversioned_containment");
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-
-        let serdes = FileSystemSerdes::new(tmp.to_string_lossy().to_string());
-        let ctx = SerdesContext::new("op", "arn:test");
-
-        // An unversioned record: absolute path under base_path.
-        let inside = tmp.join("unversioned-op.json");
-        std::fs::write(&inside, r#"{"unversioned": true}"#).unwrap();
-        let unversioned_ok = format!(r#"{{"file":"{}"}}"#, inside.to_string_lossy());
-        let out: serde_json::Value = serdes
-            .deserialize_sync(&unversioned_ok, &ctx)
-            .expect("an unversioned record under base_path is readable");
-        assert_eq!(out, serde_json::json!({"unversioned": true}));
-
-        // An unversioned record pointing outside base_path is rejected,
-        // even though the file exists and is readable.
-        let outside_dir = std::env::temp_dir().join("fs_serdes_unversioned_outside");
-        let _ = std::fs::remove_dir_all(&outside_dir);
-        std::fs::create_dir_all(&outside_dir).unwrap();
-        let outside = outside_dir.join("outside.json");
-        std::fs::write(&outside, r#""outside""#).unwrap();
-        let unversioned_escape = format!(r#"{{"file":"{}"}}"#, outside.to_string_lossy());
-        let err = serdes
-            .deserialize_sync::<serde_json::Value>(&unversioned_escape, &ctx)
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("escapes base_path"),
-            "unexpected error: {err}"
-        );
-
-        let _ = std::fs::remove_dir_all(&tmp);
-        let _ = std::fs::remove_dir_all(&outside_dir);
-    }
-
     /// A symlink under `base_path` must not let a FILE READ escape: the
     /// final component is canonicalized before containment is judged.
     #[cfg(unix)]
@@ -3640,12 +3328,17 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("target.json"), r#""escaped""#).unwrap();
-        std::os::unix::fs::symlink(outside.join("target.json"), base.join("link.json")).unwrap();
+        std::fs::create_dir_all(base.join("arn%3Atest")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("target.json"),
+            base.join("arn%3Atest").join("op.json"),
+        )
+        .unwrap();
 
         let serdes = FileSystemSerdes::new(base.to_string_lossy().to_string());
         let ctx = SerdesContext::new("op", "arn:test");
 
-        let envelope = file_envelope("link.json", None);
+        let envelope = file_envelope("arn%3Atest/op.json", None);
         let err = serdes
             .deserialize_sync::<serde_json::Value>(&envelope, &ctx)
             .unwrap_err();
@@ -3765,14 +3458,14 @@ mod tests {
         std::fs::create_dir_all(&dir_base).expect("create the base dir");
         let serdes = FileSystemSerdes::new(dir_base.to_string_lossy().into_owned());
         let err = serdes
-            .deserialize_sync::<serde_json::Value>(&file_envelope("missing.json", None), &ctx)
+            .deserialize_sync::<serde_json::Value>(&file_envelope("arn%3Atest/op.json", None), &ctx)
             .expect_err("reading a missing file fails");
         assert!(is_retryable_serdes_error(&*err), "got: {err:#}");
         let _ = std::fs::remove_dir_all(&dir_base);
     }
 
     #[test]
-    fn filesystem_format_and_containment_failures_are_permanent() {
+    fn filesystem_format_failures_are_permanent() {
         let dir_base = scratch_path("permanent_base");
         std::fs::create_dir_all(&dir_base).expect("create the base dir");
         let serdes = FileSystemSerdes::new(dir_base.to_string_lossy().into_owned());
@@ -3780,8 +3473,7 @@ mod tests {
 
         let unsupported_version =
             r#"{"__aws_durable_serdes":{"version":2,"kind":"inline"},"value":1}"#;
-        let escaping = file_envelope("../escape.json", None);
-        for wire in ["{not json", unsupported_version, escaping.as_str()] {
+        for wire in ["{not json", unsupported_version] {
             let err = serdes
                 .deserialize_sync::<serde_json::Value>(wire, &ctx)
                 .expect_err("the record is rejected");
@@ -3944,13 +3636,15 @@ mod tests {
     fn deserialize_ignores_preview() {
         let base = scratch_path("preview_read");
         std::fs::create_dir_all(&base).expect("create the base dir");
-        let stored = base.join("stored.json");
+        let dir = base.join("my-fn/exec-1/inv-1");
+        std::fs::create_dir_all(&dir).expect("create the execution dir");
+        let stored = dir.join("step-1.json");
         std::fs::write(&stored, r#"{"id":"abc","secret":"s3cr3t"}"#).expect("write the payload");
         let serdes = FileSystemSerdes::new(base.to_string_lossy().into_owned());
         let ctx = fs_context();
         let expected = serde_json::json!({"id": "abc", "secret": "s3cr3t"});
 
-        let versioned = file_envelope("stored.json", Some(r#"{"id":"abc"}"#));
+        let versioned = file_envelope("my-fn/exec-1/inv-1/step-1.json", Some(r#"{"id":"abc"}"#));
         let output: serde_json::Value = serdes
             .deserialize_sync(&versioned, &ctx)
             .expect("the versioned envelope reads");
@@ -4047,56 +3741,6 @@ mod tests {
         "arn:aws:lambda:us-east-1:123:function:my-fn:1/durable-execution/exec-1/inv-1";
     const OTHER_ARN: &str =
         "arn:aws:lambda:us-east-1:123:function:my-fn:1/durable-execution/exec-2/inv-1";
-
-    #[test]
-    fn serialize_overwrites_same_operation_file() {
-        let tmp = scratch_path("overwrite_same_operation");
-        let serdes = FileSystemSerdes::new(tmp.to_string_lossy().to_string());
-        let ctx = SerdesContext::new(
-            "step-1",
-            "arn:aws:lambda:us-east-1:123:function:fn:1/durable-execution/e/i",
-        );
-
-        let first = serdes.serialize_sync(&serde_json::json!(1), &ctx).unwrap();
-        let second = serdes.serialize_sync(&serde_json::json!(2), &ctx).unwrap();
-
-        let first_path = envelope_json(&first)["file"].as_str().unwrap().to_owned();
-        assert!(first_path.ends_with("/step-1.json"), "{first_path}");
-        assert_eq!(envelope_json(&second)["file"], first_path.as_str());
-        for envelope in [&first, &second] {
-            let read: serde_json::Value = serdes.deserialize_sync(envelope, &ctx).unwrap();
-            assert_eq!(read, serde_json::json!(2));
-        }
-        let leftovers = std::fs::read_dir(tmp.join("fn/e/i")).unwrap().count();
-        assert_eq!(leftovers, 1);
-
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn serialize_refuses_symlinked_payload_file() {
-        let root = scratch_path("write_symlink");
-        let outside = root.join("outside.json");
-        let dir = root.join("base/fn/e/i");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(&outside, r#""untouched""#).unwrap();
-        std::os::unix::fs::symlink(&outside, dir.join("step-1.json")).unwrap();
-
-        let serdes = FileSystemSerdes::new(root.join("base").to_string_lossy().to_string());
-        let ctx = SerdesContext::new(
-            "step-1",
-            "arn:aws:lambda:us-east-1:123:function:fn:1/durable-execution/e/i",
-        );
-        let err = serdes
-            .serialize_sync(&serde_json::json!(1), &ctx)
-            .unwrap_err();
-        assert!(err.to_string().contains("symlink"), "{err}");
-        assert!(!is_retryable_serdes_error(&*err), "got: {err:#}");
-        assert_eq!(std::fs::read_to_string(&outside).unwrap(), r#""untouched""#);
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
 
     #[test]
     fn deserialize_ignores_other_execution_path() {

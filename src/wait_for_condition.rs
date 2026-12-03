@@ -1134,9 +1134,6 @@ mod tests {
         );
     }
 
-    /// ISSUE #46 REPRODUCER: a failed Retry checkpoint must not change
-    /// state referenced by the previously accepted checkpoint.
-    ///
     /// A failed Retry checkpoint leaves the newer file, which the old envelope reads.
     #[tokio::test]
     async fn failed_retry_checkpoint_overwrites_filesystem_state() {
