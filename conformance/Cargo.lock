@@ -107,6 +107,7 @@ dependencies = [
  "aws-config",
  "aws-durable-execution-sdk",
  "aws-sdk-cloudwatchlogs",
+ "aws-smithy-types",
  "serde",
  "serde_json",
  "tokio",
