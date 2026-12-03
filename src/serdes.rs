@@ -4042,4 +4042,135 @@ mod tests {
         let debug = format!("{copy:?}");
         assert!(debug.contains("preview: Some(PreviewFn)"), "{debug}");
     }
+
+    const OWN_ARN: &str =
+        "arn:aws:lambda:us-east-1:123:function:my-fn:1/durable-execution/exec-1/inv-1";
+    const OTHER_ARN: &str =
+        "arn:aws:lambda:us-east-1:123:function:my-fn:1/durable-execution/exec-2/inv-1";
+
+    #[test]
+    fn serialize_overwrites_same_operation_file() {
+        let tmp = scratch_path("overwrite_same_operation");
+        let serdes = FileSystemSerdes::new(tmp.to_string_lossy().to_string());
+        let ctx = SerdesContext::new(
+            "step-1",
+            "arn:aws:lambda:us-east-1:123:function:fn:1/durable-execution/e/i",
+        );
+
+        let first = serdes.serialize_sync(&serde_json::json!(1), &ctx).unwrap();
+        let second = serdes.serialize_sync(&serde_json::json!(2), &ctx).unwrap();
+
+        let first_path = envelope_json(&first)["file"].as_str().unwrap().to_owned();
+        assert!(first_path.ends_with("/step-1.json"), "{first_path}");
+        assert_eq!(envelope_json(&second)["file"], first_path.as_str());
+        for envelope in [&first, &second] {
+            let read: serde_json::Value = serdes.deserialize_sync(envelope, &ctx).unwrap();
+            assert_eq!(read, serde_json::json!(2));
+        }
+        let leftovers = std::fs::read_dir(tmp.join("fn/e/i")).unwrap().count();
+        assert_eq!(leftovers, 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serialize_refuses_symlinked_payload_file() {
+        let root = scratch_path("write_symlink");
+        let outside = root.join("outside.json");
+        let dir = root.join("base/fn/e/i");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&outside, r#""untouched""#).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("step-1.json")).unwrap();
+
+        let serdes = FileSystemSerdes::new(root.join("base").to_string_lossy().to_string());
+        let ctx = SerdesContext::new(
+            "step-1",
+            "arn:aws:lambda:us-east-1:123:function:fn:1/durable-execution/e/i",
+        );
+        let err = serdes
+            .serialize_sync(&serde_json::json!(1), &ctx)
+            .unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!is_retryable_serdes_error(&*err), "got: {err:#}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), r#""untouched""#);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deserialize_ignores_other_execution_path() {
+        let base = scratch_path("rebuild_other_execution");
+        let serdes = FileSystemSerdes::new(base.to_string_lossy().into_owned());
+        let own = SerdesContext::new("step-1", OWN_ARN);
+        let other = SerdesContext::new("step-1", OTHER_ARN);
+        serdes.serialize_sync(&"own", &own).unwrap();
+        let other_envelope = serdes.serialize_sync(&"other", &other).unwrap();
+        let other_file = envelope_json(&other_envelope)["file"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // The other execution's envelope reads this execution's own file.
+        let out: String = serdes.deserialize_sync(&other_envelope, &own).unwrap();
+        assert_eq!(out, "own");
+
+        // The unversioned envelope reads this execution's own file too.
+        let dir = base.join("my-fn/exec-1/inv-1");
+        std::fs::write(dir.join("step-1.json"), r#""own unversioned""#).unwrap();
+        let unversioned = format!(
+            r#"{{"file":"{}"}}"#,
+            json_escape_string(&base.join(&other_file).to_string_lossy())
+        );
+        let out: String = serdes.deserialize_sync(&unversioned, &own).unwrap();
+        assert_eq!(out, "own unversioned");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn deserialize_does_not_read_other_operation_file() {
+        let base = scratch_path("rebuild_other_entity");
+        let serdes = FileSystemSerdes::new(base.to_string_lossy().into_owned());
+        let own = SerdesContext::new("step", OWN_ARN);
+        let sibling = SerdesContext::new("step-1", OWN_ARN);
+        let sibling_envelope = serdes.serialize_sync(&"sibling", &sibling).unwrap();
+        let err = serdes
+            .deserialize_sync::<String>(&sibling_envelope, &own)
+            .unwrap_err();
+        let msg = crate::error::chain_string(&*err);
+        assert!(msg.contains("failed to resolve file"), "{msg}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn deserialize_reads_own_file_for_outside_path() {
+        // A decoy file with the same name outside base_path holds a different value.
+        let base = scratch_path("rebuild_outside_base");
+        let outside = scratch_path("rebuild_outside_target");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let serdes = FileSystemSerdes::new(base.to_string_lossy().into_owned());
+        let ctx = SerdesContext::new("step-1", OWN_ARN);
+
+        let own_envelope = serdes.serialize_sync(&"own", &ctx).unwrap();
+        let own_file = envelope_json(&own_envelope)["file"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let own_name = own_file.rsplit('/').next().unwrap();
+        std::fs::write(outside.join(own_name), r#""outside""#).unwrap();
+
+        for file in [
+            format!("{}/{own_name}", outside.to_string_lossy()),
+            format!(
+                "../../../../{}/{own_name}",
+                outside.file_name().unwrap().to_string_lossy()
+            ),
+        ] {
+            let out = serdes.deserialize_sync::<String>(&file_envelope(&file, None), &ctx);
+            assert_eq!(out.as_deref().ok(), Some("own"), "{file}: {out:?}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
 }

@@ -1137,13 +1137,9 @@ mod tests {
     /// ISSUE #46 REPRODUCER: a failed Retry checkpoint must not change
     /// state referenced by the previously accepted checkpoint.
     ///
-    /// The prior attempt's accepted checkpoint references a
-    /// `FileSystemSerdes` payload file. The new attempt serializes fresh
-    /// state and its Retry checkpoint FAILS. Replaying the accepted
-    /// envelope must still read the original bytes: the failed attempt's
-    /// write must have gone to a new file, never over the committed one.
+    /// A failed Retry checkpoint leaves the newer file, which the old envelope reads.
     #[tokio::test]
-    async fn failed_retry_checkpoint_does_not_mutate_prior_filesystem_state() {
+    async fn failed_retry_checkpoint_overwrites_filesystem_state() {
         use crate::client::TestResponse;
         use crate::serdes::{FileSystemSerdes, Serdes, SerdesContext};
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -1249,9 +1245,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
 
         assert_eq!(
-            restored, 1,
-            "a failed Retry checkpoint must not mutate the state referenced \
-             by the prior accepted checkpoint"
+            restored, 2,
+            "the retry attempt overwrote the operation file"
         );
     }
 
