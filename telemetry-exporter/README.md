@@ -78,6 +78,17 @@ table then has only the partition key, and each record replaces the
 previous record of the same execution. `partition_key` and `sort_key`
 rename the attributes.
 
+`RedshiftExporter` runs one `MERGE` statement per record with the Redshift
+Data API. The statement matches rows on `execution_arn`, so the table holds
+one row per execution. The exporter does not create the table. Create it
+before the function runs, with the columns `execution_arn`,
+`execution_name`, `function_name`, `status`, `start_time`, `end_time`,
+`duration_ms`, `record_json` (type `SUPER`) and `emitted_at`. The builder
+needs `workgroup_name` (Redshift Serverless) or `cluster_identifier`
+(provisioned cluster), and `build()` returns an error without one. The
+exporter does not wait for the statement to finish. So an export succeeds
+when Redshift accepts the statement.
+
 `LambdaLogExporter`, `CloudWatchLogsExporter` and `DynamoDbExporter` write
 the `operationsByName` form of the record. `S3Exporter` and
 `RedshiftExporter` write the `operations` array. `SqsExporter` and
@@ -120,43 +131,6 @@ return that text.
 
 To unit test an exporter, build a record with `TelemetryRecord::new` and
 `OperationRecord::new`, then assign the fields the test needs.
-
-### `RedshiftExporter`
-
-`RedshiftExporter` runs one `MERGE` statement per record with the Redshift
-Data API. It matches rows on `execution_arn`, so the table holds one row per
-execution. The table must exist. Its columns are `execution_arn`,
-`execution_name`, `function_name`, `status`, `start_time`, `end_time`,
-`duration_ms`, `record_json` (type `SUPER`) and `emitted_at`.
-
-The builder needs `workgroup_name` (Redshift Serverless) or
-`cluster_identifier` (provisioned cluster), and `build()` returns an error
-without one. `database` is the builder's argument. `db_user`, `secret_arn`,
-`region` and `client` are optional. `table` defaults to
-`durable_execution_telemetry` and `schema` to `public`. Both must match
-`^[a-zA-Z_][a-zA-Z0-9_]*$`, and `build()` returns an error otherwise.
-
-The Data API runs a statement asynchronously. The exporter does not wait for
-the statement to finish. An export succeeds when Redshift accepts the
-statement.
-
-```rust,no_run
-# #[cfg(feature = "redshift")]
-# fn build() -> Result<(), aws_durable_execution_sdk::BoxError> {
-use aws_durable_execution_sdk_telemetry_exporter::{
-    DurableExecutionTelemetry, RedshiftExporter,
-};
-
-let exporter = RedshiftExporter::builder("dev")
-    .workgroup_name("my-workgroup")
-    .build()?;
-let telemetry = DurableExecutionTelemetry::builder()
-    .exporter(exporter)
-    .build();
-# drop(telemetry);
-# Ok(())
-# }
-```
 
 ## Configuration
 
