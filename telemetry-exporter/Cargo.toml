@@ -2,9 +2,10 @@
 # The telemetry exporter is its OWN cargo workspace, like conformance/ and
 # examples/. The root workspace's direct-dependency allowlist
 # (scripts/check-direct-deps.sh) covers every root member, and this crate's
-# `cloudwatch-logs` and `http` features depend on aws-sdk-cloudwatchlogs and
-# the aws-smithy HTTP crates, which are not on that list. A separate
-# workspace keeps the SDK's dependency graph unchanged.
+# exporter features depend on AWS service clients
+# (aws-sdk-cloudwatchlogs, aws-sdk-dynamodb, aws-sdk-firehose, aws-sdk-s3,
+# aws-sdk-sqs) and the aws-smithy HTTP crates, which are not on that list. A
+# separate workspace keeps the SDK's dependency graph unchanged.
 members = ["."]
 resolver = "2"
 
@@ -51,7 +52,11 @@ workspace = true
 # an exporter that the build enables.
 [features]
 # Enables `CloudWatchLogsExporter`.
-cloudwatch-logs = ["dep:aws-config", "dep:aws-sdk-cloudwatchlogs"]
+cloudwatch-logs = ["dep:aws-config", "dep:aws-sdk-cloudwatchlogs", "dep:aws-smithy-types"]
+# Enables `DynamoDbExporter`.
+dynamodb = ["dep:aws-config", "dep:aws-sdk-dynamodb", "dep:aws-smithy-types"]
+# Enables `FirehoseExporter`.
+firehose = ["dep:aws-config", "dep:aws-sdk-firehose", "dep:aws-smithy-types"]
 # Enables `HttpExporter`.
 http = ["http-client"]
 # Compiles the private HTTP sender in `src/http.rs`. It is not part of the
@@ -63,6 +68,10 @@ http-client = [
     "dep:aws-smithy-types",
     "tokio/time",
 ]
+# Enables `S3Exporter`.
+s3 = ["dep:aws-config", "dep:aws-sdk-s3", "dep:aws-smithy-types"]
+# Enables `SqsExporter`.
+sqs = ["dep:aws-config", "dep:aws-sdk-sqs", "dep:sha2", "dep:aws-smithy-types"]
 
 [dependencies]
 aws-durable-execution-sdk = { path = ".." }
@@ -73,6 +82,26 @@ aws-config = { version = "1", optional = true, default-features = false, feature
     "rt-tokio",
 ] }
 aws-sdk-cloudwatchlogs = { version = "1", optional = true, default-features = false, features = [
+    "behavior-version-latest",
+    "default-https-client",
+    "rt-tokio",
+] }
+aws-sdk-dynamodb = { version = "1", optional = true, default-features = false, features = [
+    "behavior-version-latest",
+    "default-https-client",
+    "rt-tokio",
+] }
+aws-sdk-firehose = { version = "1", optional = true, default-features = false, features = [
+    "behavior-version-latest",
+    "default-https-client",
+    "rt-tokio",
+] }
+aws-sdk-s3 = { version = "1", optional = true, default-features = false, features = [
+    "behavior-version-latest",
+    "default-https-client",
+    "rt-tokio",
+] }
+aws-sdk-sqs = { version = "1", optional = true, default-features = false, features = [
     "behavior-version-latest",
     "default-https-client",
     "rt-tokio",
@@ -88,9 +117,14 @@ aws-smithy-runtime-api = { version = "1", optional = true, default-features = fa
     "client",
     "http-1x",
 ] }
-aws-smithy-types = { version = "1", optional = true, default-features = false }
+# The shared `call_error` formats a service error with `DisplayErrorContext`.
+# The HTTP sender uses the request body and byte stream types.
+aws-smithy-types = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The SQS exporter hashes a FIFO ID that is over the length limit. The root
+# crate already uses this version.
+sha2 = { version = "0.10", optional = true }
 tokio = { version = "1.44", features = ["rt", "sync"] }
 tracing = "0.1"
 
@@ -101,6 +135,20 @@ aws-durable-execution-sdk = { path = "..", features = ["test-util"] }
 aws-sdk-cloudwatchlogs = { version = "1", default-features = false, features = [
     "test-util",
 ] }
+# The DynamoDB exporter tests mock the client the same way.
+aws-sdk-dynamodb = { version = "1", default-features = false, features = [
+    "test-util",
+] }
+# The Firehose exporter tests mock the service client the same way.
+aws-sdk-firehose = { version = "1", default-features = false, features = [
+    "test-util",
+] }
+# The S3 exporter tests mock the service client the same way.
+aws-sdk-s3 = { version = "1", default-features = false, features = [
+    "test-util",
+] }
+# The SQS exporter tests mock the service client the same way.
+aws-sdk-sqs = { version = "1", default-features = false, features = ["test-util"] }
 aws-smithy-mocks = "0.3"
 # Installs a test's tracing subscriber so that it receives an event
 # whichever thread reached the event's callsite first.
