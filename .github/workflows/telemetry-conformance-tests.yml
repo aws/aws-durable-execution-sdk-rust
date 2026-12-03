@@ -7,9 +7,7 @@ name: Telemetry Conformance Tests
 
 on:
   pull_request:
-    # feat/telemetry-exporter is the branch of the telemetry exporter PR,
-    # which this PR is stacked on. Remove it when this PR targets main.
-    branches: [main, feat/telemetry-exporter]
+    branches: [main]
     paths:
       - "src/**"
       - "Cargo.toml"
@@ -63,7 +61,7 @@ jobs:
     # telemetry-1 to telemetry-4, which match the handlers in
     # conformance/telemetry/. Advance the pin when this repository adds
     # handlers for later requirements.
-    uses: aws/aws-durable-execution-conformance-tests/.github/workflows/telemetry-suite.yml@30915949a9f08023f6227357338d3a7cf1495313
+    uses: aws/aws-durable-execution-conformance-tests/.github/workflows/telemetry-suite.yml@db296f5bc6b8b7d5b05071b3a34f453897fdb96d
     with:
       language: rust
       resource_prefix: rust
