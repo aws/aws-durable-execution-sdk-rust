@@ -330,7 +330,7 @@ changed the public API. It checks the formatting of the `conformance` and
 workspace member. A pull request that fails `make check` wastes a CI run and a
 reviewer's first pass.
 
-CI runs four workflows on a pull request. `ci.yml` splits `make check` into a
+CI runs five workflows on a pull request. `ci.yml` splits `make check` into a
 `check` job and a `dependencies` job, verifies the declared minimum Rust
 version with an `msrv` job, guards the public API surface with an
 `external-types` job (no foreign type may reach the public API unless the
@@ -342,9 +342,12 @@ default members and lints every workspace member. It also runs the
 `telemetry-exporter` tests and doc build.
 `codeql.yml` runs static analysis over the Rust sources.
 `conformance-tests.yml` runs the ten conformance suites when the SDK or the
-handlers change. `cloud-tests.yml` deploys the example stacks and runs the cloud
-harness. Everything must be green before merge. The conformance and cloud
-workflows need credentials for the project's test account, which a pull request
+handlers change. `telemetry-conformance-tests.yml` runs the Durable Execution
+Telemetry conformance suite against the handlers in `conformance/telemetry/`
+when the SDK, the telemetry exporter or those handlers change.
+`cloud-tests.yml` deploys the example stacks and runs the cloud
+harness. Everything must be green before merge. The conformance, telemetry conformance
+and cloud workflows need credentials for the project's test account, which a pull request
 from a fork cannot obtain, so a maintainer runs those for you.
 
 A reviewer reads for the things no automated check can see. Documentation on a new public
