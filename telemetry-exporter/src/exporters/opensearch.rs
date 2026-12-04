@@ -402,6 +402,15 @@ mod tests {
     const ARN: &str = "arn:aws:lambda:us-east-1:123456789012:function:f:1/durable-execution/e/i";
     const ENCODED_ARN: &str = "arn%3Aaws%3Alambda%3Aus-east-1%3A123456789012%3Afunction%3Af%3A1%2Fdurable-execution%2Fe%2Fi";
 
+    /// A password for the tests. No test depends on its value.
+    fn password() -> String {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time should be after UNIX_EPOCH")
+            .as_nanos();
+        format!("pw-{nanos}")
+    }
+
     fn credentials() -> Credentials {
         Credentials::new(
             "AKIDEXAMPLE",
@@ -464,10 +473,11 @@ mod tests {
 
     #[test]
     fn builder_settings_reach_the_exporter() {
+        let password = password();
         let exporter = OpenSearchExporter::builder("https://x.example/")
             .index_name("idx")
             .region("eu-west-1")
-            .basic_auth("user", "pass")
+            .basic_auth("user", &password)
             .timeout_ms(250)
             .max_record_size_bytes(99)
             .build();
@@ -478,7 +488,7 @@ mod tests {
             exporter.auth,
             Auth::Basic {
                 username: "user".to_owned(),
-                password: "pass".to_owned()
+                password
             }
         );
         assert_eq!(exporter.sender.timeout(), Duration::from_millis(250));
@@ -502,12 +512,13 @@ mod tests {
 
     #[test]
     fn debug_output_hides_the_password() {
+        let password = password();
         let exporter = OpenSearchExporter::builder("https://x.example")
-            .basic_auth("user", "hunter2")
+            .basic_auth("user", &password)
             .build();
         let text = format!("{exporter:?}");
         assert!(text.contains("user"), "{text}");
-        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains(&password), "{text}");
         assert!(format!("{:?}", Auth::SigV4).contains("SigV4"));
     }
 
@@ -603,9 +614,10 @@ mod tests {
     #[tokio::test]
     async fn puts_the_array_form_with_basic_auth() {
         let (url, server) = serve_once(ok("{\"result\":\"created\"}")).await;
+        let password = password();
         let exporter = OpenSearchExporter::builder(endpoint_of(&url))
             .index_name("idx")
-            .basic_auth("user", "pass")
+            .basic_auth("user", &password)
             .build();
         let mut execution = record(vec![op("fetch", "SUCCEEDED")]);
         execution.execution_arn = ARN.to_owned();
@@ -617,7 +629,10 @@ mod tests {
         );
         assert_eq!(
             header_values(&request, "authorization"),
-            ["Basic dXNlcjpwYXNz"]
+            [format!(
+                "Basic {}",
+                base64_encode(format!("user:{password}").as_bytes())
+            )]
         );
         assert_eq!(
             header_values(&request, "content-type"),
@@ -663,7 +678,7 @@ mod tests {
         let body = "x".repeat(600);
         let (url, _server) = serve_once(reply(403, "Forbidden", &body)).await;
         let exporter = OpenSearchExporter::builder(endpoint_of(&url))
-            .basic_auth("u", "p")
+            .basic_auth("u", password())
             .build();
         let error = exporter
             .export(&record(vec![]))
@@ -682,7 +697,7 @@ mod tests {
     async fn a_failed_status_with_no_body_names_only_the_status() {
         let (url, _server) = serve_once(reply(500, "Internal Server Error", "")).await;
         let exporter = OpenSearchExporter::builder(endpoint_of(&url))
-            .basic_auth("u", "p")
+            .basic_auth("u", password())
             .build();
         let error = exporter
             .export(&record(vec![]))
@@ -698,7 +713,7 @@ mod tests {
     async fn a_request_that_does_not_finish_is_an_export_error() {
         let (url, _server) = serve_once(Reply::Silent).await;
         let exporter = OpenSearchExporter::builder(endpoint_of(&url))
-            .basic_auth("u", "p")
+            .basic_auth("u", password())
             .timeout_ms(50)
             .build();
         let error = exporter
