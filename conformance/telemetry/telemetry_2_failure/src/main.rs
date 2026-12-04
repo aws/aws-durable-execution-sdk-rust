@@ -35,7 +35,7 @@ async fn main() -> Result<(), lambda_runtime::Error> {
         .input(ContentSetting::Include)
         .output(ContentSetting::Include);
     let telemetry = DurableExecutionTelemetry::builder()
-        .exporter(CloudWatchLogsExporter::builder(log_group).build())
+        .exporter(CloudWatchLogsExporter::builder(log_group).build()?)
         .emit_mode(EmitMode::OnComplete)
         .operation_detail(OperationDetail::TopLevel)
         .sampling_rate(1.0)

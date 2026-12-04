@@ -76,6 +76,33 @@ enable its feature:
 aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["aurora", "cloudwatch-logs", "dynamodb", "eventbridge", "file", "firehose", "http", "opensearch", "otel", "redshift", "s3", "sqs"] }
 ```
 
+The `build` method of each exporter builder returns
+`Result<_, ExporterConfigError>`, except the `build` method of
+`FileExporterBuilder`, which returns the exporter. `build` returns an error
+when it can tell from the configuration alone that every export would
+fail. It makes no network call. `ExporterConfigError` implements
+`std::error::Error`, so `?` converts it to `BoxError`:
+
+```rust,no_run
+# #[cfg(feature = "http")]
+# {
+use std::time::Duration;
+
+use aws_durable_execution_sdk as durable;
+use aws_durable_execution_sdk_telemetry_exporter::{
+    DurableExecutionTelemetry, HttpExporter,
+};
+
+fn telemetry() -> Result<DurableExecutionTelemetry, durable::BoxError> {
+    let exporter = HttpExporter::builder("https://example.com/telemetry")
+        .header("Authorization", "Bearer token")
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    Ok(DurableExecutionTelemetry::builder().exporter(exporter).build())
+}
+# }
+```
+
 `DynamoDbExporter` writes each record as one item. The item has the
 attributes of the record and a partition key attribute (`pk`), which holds
 the execution ARN. It also has a sort key attribute (`sk`), which holds the
@@ -123,8 +150,11 @@ methods:
 | `operations_format` | `OperationsFormat::Array` | `Array` sends `operations`. `ByName` sends `operationsByName`. |
 | `max_record_size_bytes` | No limit | Truncates a larger record before sending. |
 
-The endpoint must answer with a status from 200 to 299. Any other status is
-an export error that names the status. The exporter follows no redirects and
+`build` returns an error when the URL does not parse, when the URL does not
+start with `http://` or `https://`, or when a header name or value is
+invalid. The error message includes neither the URL nor a header value. The
+endpoint must answer with a status from 200 to 299. Any other status is an
+export error that names the status. The exporter follows no redirects and
 does not retry.
 
 `OpenSearchExporter` sends `PUT {endpoint}/{index}/_doc/{execution ARN}`
@@ -140,8 +170,9 @@ It has these builder methods:
 | `timeout` | 10 seconds | Fails a request that does not finish in this time. |
 | `max_record_size_bytes` | `10000000` | Truncates a larger record before sending. |
 
-The exporter does not create the index. Any status outside 200 to 299 is an
-export error that names the status and includes the first 500 characters of
+`build` returns an error when the endpoint and the index name do not form
+a URL that starts with `http://` or `https://`. The exporter does not
+create the index. Any status outside 200 to 299 is an export error that names the status and includes the first 500 characters of
 the response body.
 
 `OtelExporter` sends each record as one OTLP log record in an
@@ -156,6 +187,10 @@ a string. The exporter supports JSON only: `build` returns an error for
 | `timeout` | 10 seconds | Fails a request that does not finish in this time. |
 | `operations_format` | `OperationsFormat::Array` | `Array`, `ByName` or `Both` in the log body. |
 | `max_record_size_bytes` | `1000000` | Truncates a record whose whole request body is larger. `0` disables truncation. |
+
+`build` also returns an error when the endpoint does not parse, when the
+endpoint does not start with `http://` or `https://`, or when a header name
+or value is invalid.
 
 The size limit of `OtelExporter` measures the whole request body, which
 embeds the record as an escaped string. An exporter measures a different
