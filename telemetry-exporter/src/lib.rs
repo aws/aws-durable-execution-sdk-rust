@@ -37,14 +37,15 @@
 //!
 //! # Features
 //!
-//! No feature is on by default. An exporter that needs a service client is
-//! behind its own feature, so a build compiles only the clients of the
-//! exporters it enables.
+//! No feature is on by default. An exporter that needs a service client or an
+//! extra part of `tokio` is behind its own feature, so a build compiles only
+//! the dependencies of the exporters it enables.
 //!
 //! | Feature | Enables |
 //! | --- | --- |
 //! | `cloudwatch-logs` | `CloudWatchLogsExporter`, which writes to a log group of your choice |
 //! | `dynamodb` | `DynamoDbExporter`, which writes each record as an item of a table |
+//! | `file` | `FileExporter`, which writes to files in a directory |
 //! | `firehose` | `FirehoseExporter`, which sends each record to a Firehose delivery stream |
 //! | `s3` | `S3Exporter`, which writes one object per execution to a bucket |
 //! | `sqs` | `SqsExporter`, which sends each record to an SQS queue |
@@ -76,6 +77,8 @@ pub use exporters::{CloudWatchLogsExporter, CloudWatchLogsExporterBuilder};
 pub use exporters::{DEFAULT_MAX_RECORD_SIZE_BYTES, LambdaLogExporter};
 #[cfg(feature = "dynamodb")]
 pub use exporters::{DynamoDbExporter, DynamoDbExporterBuilder};
+#[cfg(feature = "file")]
+pub use exporters::{FileExporter, FileExporterBuilder, FileMode};
 #[cfg(feature = "firehose")]
 pub use exporters::{FirehoseExporter, FirehoseExporterBuilder};
 #[cfg(feature = "s3")]

@@ -12,6 +12,8 @@ mod call_error;
 mod cloudwatch_logs;
 #[cfg(feature = "dynamodb")]
 mod dynamodb;
+#[cfg(feature = "file")]
+mod file;
 #[cfg(feature = "firehose")]
 mod firehose;
 mod lambda_log;
@@ -24,6 +26,8 @@ mod sqs;
 pub use cloudwatch_logs::{CloudWatchLogsExporter, CloudWatchLogsExporterBuilder};
 #[cfg(feature = "dynamodb")]
 pub use dynamodb::{DynamoDbExporter, DynamoDbExporterBuilder};
+#[cfg(feature = "file")]
+pub use file::{FileExporter, FileExporterBuilder, FileMode};
 #[cfg(feature = "firehose")]
 pub use firehose::{FirehoseExporter, FirehoseExporterBuilder};
 pub use lambda_log::LambdaLogExporter;
