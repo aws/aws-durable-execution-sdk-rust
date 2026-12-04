@@ -43,8 +43,12 @@
 //!
 //! | Feature | Enables |
 //! | --- | --- |
-//! | `cloudwatch-logs` | `CloudWatchLogsExporter`, which writes to a log group of your choice |
 //! | `aurora` | `AuroraExporter`, which upserts one row per execution through the RDS Data API |
+//! | `cloudwatch-logs` | `CloudWatchLogsExporter`, which writes to a log group of your choice |
+//! | `dynamodb` | `DynamoDbExporter`, which writes each record as an item of a table |
+//! | `firehose` | `FirehoseExporter`, which sends each record to a Firehose delivery stream |
+//! | `s3` | `S3Exporter`, which writes one object per execution to a bucket |
+//! | `sqs` | `SqsExporter`, which sends each record to an SQS queue |
 
 // Compiles the README's Rust examples as doctests, so a README example that
 // stops compiling fails `cargo test`.
@@ -73,6 +77,14 @@ pub use exporters::{AuroraEngine, AuroraExporter, AuroraExporterBuilder};
 #[cfg(feature = "cloudwatch-logs")]
 pub use exporters::{CloudWatchLogsExporter, CloudWatchLogsExporterBuilder};
 pub use exporters::{DEFAULT_MAX_RECORD_SIZE_BYTES, LambdaLogExporter};
+#[cfg(feature = "dynamodb")]
+pub use exporters::{DynamoDbExporter, DynamoDbExporterBuilder};
+#[cfg(feature = "firehose")]
+pub use exporters::{FirehoseExporter, FirehoseExporterBuilder};
+#[cfg(feature = "s3")]
+pub use exporters::{S3Exporter, S3ExporterBuilder, S3Partitioning};
+#[cfg(feature = "sqs")]
+pub use exporters::{SqsExporter, SqsExporterBuilder};
 pub use plugin::{DurableExecutionTelemetry, DurableExecutionTelemetryBuilder};
 pub use record::{
     ErrorRecord, ExecutionStatus, OperationRecord, RECORD_TYPE, SCHEMA_VERSION, TelemetryRecord,
@@ -95,6 +107,32 @@ pub use aws_sdk_cloudwatchlogs::Client as CloudWatchLogsClient;
 // defines. The re-export has the same purpose as the one above.
 #[cfg(feature = "aurora")]
 pub use aws_sdk_rdsdata::Client as RdsDataClient;
+
+// `DynamoDbExporterBuilder::client` takes this type. The re-export is there
+// for the same reason as `CloudWatchLogsClient`: a caller needs no direct
+// dependency on `aws-sdk-dynamodb`, and no second version of it.
+#[cfg(feature = "dynamodb")]
+pub use aws_sdk_dynamodb::Client as DynamoDbClient;
+
+// `FirehoseExporterBuilder::client` takes this type, which another crate
+// defines. The re-export lets a caller name it without a direct dependency
+// on `aws-sdk-firehose`, for the same reason as `CloudWatchLogsClient`.
+#[cfg(feature = "firehose")]
+pub use aws_sdk_firehose::Client as FirehoseClient;
+
+// `S3ExporterBuilder::client` takes this type, which another crate defines.
+// Without the re-export, a caller would need a direct dependency on
+// `aws-sdk-s3`. The caller's version of that crate could then differ from
+// this crate's version. The two `Client` types would not match.
+#[cfg(feature = "s3")]
+pub use aws_sdk_s3::Client as S3Client;
+
+// `SqsExporterBuilder::client` takes this type, which another crate
+// defines. Without the re-export, a caller would need a direct dependency
+// on `aws-sdk-sqs` to name it, and the caller's version of that crate could
+// differ from this crate's version.
+#[cfg(feature = "sqs")]
+pub use aws_sdk_sqs::Client as SqsClient;
 
 /// The `tracing` target of every event this crate logs.
 pub(crate) const TARGET: &str = "aws_durable_execution_sdk_telemetry_exporter";
