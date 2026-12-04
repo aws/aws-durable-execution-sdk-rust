@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use aws_durable_execution_sdk::BoxError;
 
+use crate::error::ExporterConfigError;
 use crate::exporter::{ExportFuture, TelemetryExporter};
 use crate::http::HttpSender;
 use crate::record::TelemetryRecord;
@@ -61,8 +62,9 @@ impl HttpMethod {
 ///     .method(HttpMethod::Put)
 ///     .header("Authorization", "Bearer token")
 ///     .timeout_ms(5_000)
-///     .build();
+///     .build()?;
 /// # drop(exporter);
+/// # Ok::<(), aws_durable_execution_sdk::BoxError>(())
 /// ```
 #[derive(Debug)]
 pub struct HttpExporter {
@@ -163,16 +165,21 @@ impl HttpExporterBuilder {
     }
 
     /// Builds the exporter.
-    pub fn build(self) -> HttpExporter {
+    ///
+    /// # Errors
+    ///
+    /// This version returns no error. The return type is a `Result` so
+    /// that a later version can check the configuration here.
+    pub fn build(self) -> Result<HttpExporter, ExporterConfigError> {
         let timeout = Duration::from_millis(self.timeout_ms);
-        HttpExporter {
+        Ok(HttpExporter {
             url: self.url,
             method: self.method,
             headers: self.headers,
             operations_format: self.operations_format,
             max_record_size_bytes: self.max_record_size_bytes,
             sender: HttpSender::new(timeout),
-        }
+        })
     }
 }
 
@@ -210,7 +217,7 @@ mod tests {
 
     #[test]
     fn defaults_match_the_documented_values() {
-        let exporter = HttpExporter::builder("http://x/").build();
+        let exporter = HttpExporter::builder("http://x/").build().expect("built");
         assert_eq!(exporter.method, HttpMethod::Post);
         assert_eq!(exporter.sender.timeout(), Duration::from_secs(10));
         assert_eq!(exporter.max_record_size_bytes(), None);
@@ -226,7 +233,8 @@ mod tests {
             .timeout_ms(250)
             .operations_format(OperationsFormat::ByName)
             .max_record_size_bytes(99)
-            .build();
+            .build()
+            .expect("built");
         assert_eq!(exporter.method, HttpMethod::Put);
         assert_eq!(exporter.headers, [("a".to_owned(), "1".to_owned())]);
         assert_eq!(exporter.sender.timeout(), Duration::from_millis(250));
@@ -237,7 +245,7 @@ mod tests {
     #[tokio::test]
     async fn posts_the_array_form_as_json_by_default() {
         let (url, server) = serve_once(ok("")).await;
-        let exporter = HttpExporter::builder(url).build();
+        let exporter = HttpExporter::builder(url).build().expect("built");
         exporter
             .export(&record(vec![op("fetch", "SUCCEEDED")]))
             .await
@@ -265,7 +273,8 @@ mod tests {
         let exporter = HttpExporter::builder(url)
             .method(HttpMethod::Put)
             .operations_format(OperationsFormat::ByName)
-            .build();
+            .build()
+            .expect("built");
         exporter
             .export(&record(vec![op("fetch", "SUCCEEDED")]))
             .await
@@ -286,7 +295,8 @@ mod tests {
         let exporter = HttpExporter::builder(url)
             .header("Authorization", "Bearer t")
             .header("content-type", "application/vnd.test+json")
-            .build();
+            .build()
+            .expect("built");
         exporter.export(&record(vec![])).await.expect("exported");
         let request = server.await.expect("server").to_lowercase();
         assert!(request.contains("authorization: bearer t\r\n"), "{request}");
@@ -303,7 +313,7 @@ mod tests {
     #[tokio::test]
     async fn accepts_any_2xx_status() {
         let (url, _server) = serve_once(reply(204, "No Content", "")).await;
-        let exporter = HttpExporter::builder(url).build();
+        let exporter = HttpExporter::builder(url).build().expect("built");
         exporter
             .export(&record(vec![]))
             .await
@@ -313,7 +323,7 @@ mod tests {
     #[tokio::test]
     async fn a_non_2xx_status_is_an_error_that_names_the_status() {
         let (url, _server) = serve_once(reply(500, "Internal Server Error", "oops")).await;
-        let exporter = HttpExporter::builder(url).build();
+        let exporter = HttpExporter::builder(url).build().expect("built");
         let error = exporter.export(&record(vec![])).await.unwrap_err();
         assert_eq!(
             error.to_string(),
@@ -325,7 +335,7 @@ mod tests {
     async fn an_error_includes_only_the_start_of_a_long_body() {
         let body = "x".repeat(300);
         let (url, _server) = serve_once(reply(400, "Bad Request", &body)).await;
-        let exporter = HttpExporter::builder(url).build();
+        let exporter = HttpExporter::builder(url).build().expect("built");
         let error = exporter.export(&record(vec![])).await.unwrap_err();
         assert_eq!(
             error.to_string(),
@@ -339,7 +349,7 @@ mod tests {
     #[tokio::test]
     async fn a_redirect_is_an_error_and_is_not_followed() {
         let (url, _server) = serve_once(reply(302, "Found", "")).await;
-        let exporter = HttpExporter::builder(url).build();
+        let exporter = HttpExporter::builder(url).build().expect("built");
         let error = exporter.export(&record(vec![])).await.unwrap_err();
         assert_eq!(
             error.to_string(),
@@ -350,7 +360,10 @@ mod tests {
     #[tokio::test]
     async fn a_slow_endpoint_is_a_timeout_error() {
         let (url, _server) = serve_once(Reply::Silent).await;
-        let exporter = HttpExporter::builder(url).timeout_ms(100).build();
+        let exporter = HttpExporter::builder(url)
+            .timeout_ms(100)
+            .build()
+            .expect("built");
         let error = exporter.export(&record(vec![])).await.unwrap_err();
         assert_eq!(
             error.to_string(),
@@ -360,7 +373,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_invalid_url_is_an_export_error() {
-        let exporter = HttpExporter::builder("not a url").build();
+        let exporter = HttpExporter::builder("not a url").build().expect("built");
         let error = exporter.export(&record(vec![])).await.unwrap_err();
         assert!(
             error.to_string().starts_with("HttpExporter: invalid URL"),

@@ -5,6 +5,7 @@ use std::time::Duration;
 use aws_durable_execution_sdk::BoxError;
 use serde_json::{Value, json};
 
+use crate::error::ExporterConfigError;
 use crate::exporter::{ExportFuture, TelemetryExporter};
 use crate::http::HttpSender;
 use crate::record::{ExecutionStatus, TelemetryRecord};
@@ -245,9 +246,11 @@ impl OtelExporterBuilder {
     /// # Errors
     ///
     /// Returns an error when the protocol is [`OtlpProtocol::HttpProtobuf`].
-    pub fn build(self) -> Result<OtelExporter, BoxError> {
+    pub fn build(self) -> Result<OtelExporter, ExporterConfigError> {
         if self.protocol != OtlpProtocol::HttpJson {
-            return Err("OtelExporter: http/protobuf is not supported. Use http/json.".into());
+            return Err(ExporterConfigError::new(
+                "OtelExporter: http/protobuf is not supported. Use http/json.",
+            ));
         }
         let timeout = Duration::from_millis(self.timeout_ms);
         Ok(OtelExporter {
@@ -349,7 +352,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "OtelExporter: http/protobuf is not supported. Use http/json."
+            "invalid exporter configuration: OtelExporter: http/protobuf is not supported. Use http/json."
         );
     }
 

@@ -7,6 +7,7 @@ use aws_sdk_firehose::primitives::Blob;
 use aws_sdk_firehose::types::Record;
 
 use super::call_error::call_error;
+use crate::error::ExporterConfigError;
 use crate::exporter::{ExportFuture, TelemetryExporter};
 use crate::record::TelemetryRecord;
 use crate::render::{OperationsFormat, render_json};
@@ -142,8 +143,9 @@ impl FirehoseExporterBuilder {
     /// let config = SdkConfig::builder().build();
     /// let exporter = FirehoseExporter::builder("my-telemetry-stream")
     ///     .client(FirehoseClient::new(&config))
-    ///     .build();
+    ///     .build()?;
     /// # drop(exporter);
+    /// # Ok::<(), aws_durable_execution_sdk::BoxError>(())
     /// ```
     pub fn client(mut self, client: crate::FirehoseClient) -> Self {
         self.client = Some(client);
@@ -151,14 +153,19 @@ impl FirehoseExporterBuilder {
     }
 
     /// Builds the exporter.
-    pub fn build(self) -> FirehoseExporter {
-        FirehoseExporter {
+    ///
+    /// # Errors
+    ///
+    /// This version returns no error. The return type is a `Result` so
+    /// that a later version can check the configuration here.
+    pub fn build(self) -> Result<FirehoseExporter, ExporterConfigError> {
+        Ok(FirehoseExporter {
             delivery_stream_name: self.delivery_stream_name,
             region: self.region,
             operations_format: self.operations_format,
             max_record_size_bytes: self.max_record_size_bytes,
             client: tokio::sync::OnceCell::new_with(self.client),
-        }
+        })
     }
 }
 
@@ -177,6 +184,7 @@ impl TelemetryExporter for FirehoseExporter {
 }
 
 #[cfg(test)]
+#[expect(clippy::expect_used, reason = "a test fails by panicking")]
 mod tests {
     use super::*;
     use crate::render::tests::{op, record};
@@ -203,7 +211,8 @@ mod tests {
             .region("us-west-2")
             .max_record_size_bytes(10)
             .operations_format(OperationsFormat::Both)
-            .build();
+            .build()
+            .expect("built");
         assert_eq!(exporter.max_record_size_bytes(), Some(10));
         assert_eq!(exporter.operations_format(), OperationsFormat::Both);
         assert_eq!(exporter.region.as_deref(), Some("us-west-2"));
@@ -211,7 +220,7 @@ mod tests {
 
     #[test]
     fn the_defaults_are_the_array_form_and_one_million_bytes() {
-        let exporter = FirehoseExporter::builder("s").build();
+        let exporter = FirehoseExporter::builder("s").build().expect("built");
         assert_eq!(exporter.max_record_size_bytes(), Some(1_000_000));
         assert_eq!(exporter.operations_format(), OperationsFormat::Array);
         assert_eq!(exporter.region, None);
@@ -231,7 +240,10 @@ mod tests {
             })
             .then_output(output);
         let client = mock_client!(aws_sdk_firehose, RuleMode::MatchAny, [&put]);
-        let exporter = FirehoseExporter::builder("stream").client(client).build();
+        let exporter = FirehoseExporter::builder("stream")
+            .client(client)
+            .build()
+            .expect("built");
 
         assert!(
             exporter
@@ -246,7 +258,10 @@ mod tests {
     async fn each_record_is_one_call() {
         let put = mock!(Client::put_record).then_output(output);
         let client = mock_client!(aws_sdk_firehose, RuleMode::MatchAny, [&put]);
-        let exporter = FirehoseExporter::builder("stream").client(client).build();
+        let exporter = FirehoseExporter::builder("stream")
+            .client(client)
+            .build()
+            .expect("built");
 
         let r = record(Vec::new());
         assert!(exporter.export(&r).await.is_ok());
@@ -266,7 +281,8 @@ mod tests {
         let exporter = FirehoseExporter::builder("stream")
             .operations_format(OperationsFormat::ByName)
             .client(client)
-            .build();
+            .build()
+            .expect("built");
 
         assert!(
             exporter
@@ -283,7 +299,10 @@ mod tests {
             PutRecordError::ResourceNotFoundException(ResourceNotFoundException::builder().build())
         });
         let client = mock_client!(aws_sdk_firehose, RuleMode::MatchAny, [&put]);
-        let exporter = FirehoseExporter::builder("stream").client(client).build();
+        let exporter = FirehoseExporter::builder("stream")
+            .client(client)
+            .build()
+            .expect("built");
 
         let error = exporter
             .export(&record(Vec::new()))
@@ -300,7 +319,10 @@ mod tests {
     async fn flush_sends_nothing() {
         let put = mock!(Client::put_record).then_output(output);
         let client = mock_client!(aws_sdk_firehose, RuleMode::MatchAny, [&put]);
-        let exporter = FirehoseExporter::builder("stream").client(client).build();
+        let exporter = FirehoseExporter::builder("stream")
+            .client(client)
+            .build()
+            .expect("built");
 
         assert!(exporter.flush().await.is_ok());
         assert_eq!(put.num_calls(), 0);
@@ -310,7 +332,8 @@ mod tests {
     async fn builds_a_client_from_the_default_chain() {
         let exporter = FirehoseExporter::builder("stream")
             .region("eu-west-1")
-            .build();
+            .build()
+            .expect("built");
         let client = exporter.client().await;
         assert_eq!(
             client.config().region().map(ToString::to_string).as_deref(),

@@ -12,6 +12,7 @@ use aws_sdk_cloudwatchlogs::types::InputLogEvent;
 
 use super::DEFAULT_MAX_RECORD_SIZE_BYTES;
 use super::call_error::call_error;
+use crate::error::ExporterConfigError;
 use crate::exporter::{ExportFuture, TelemetryExporter};
 use crate::record::TelemetryRecord;
 use crate::render::{OperationsFormat, render_json};
@@ -232,8 +233,9 @@ impl CloudWatchLogsExporterBuilder {
     /// let config = SdkConfig::builder().build();
     /// let exporter = CloudWatchLogsExporter::builder("my-telemetry-group")
     ///     .client(CloudWatchLogsClient::new(&config))
-    ///     .build();
+    ///     .build()?;
     /// # drop(exporter);
+    /// # Ok::<(), aws_durable_execution_sdk::BoxError>(())
     /// ```
     pub fn client(mut self, client: crate::CloudWatchLogsClient) -> Self {
         self.client = Some(client);
@@ -241,15 +243,20 @@ impl CloudWatchLogsExporterBuilder {
     }
 
     /// Builds the exporter.
-    pub fn build(self) -> CloudWatchLogsExporter {
-        CloudWatchLogsExporter {
+    ///
+    /// # Errors
+    ///
+    /// This version returns no error. The return type is a `Result` so
+    /// that a later version can check the configuration here.
+    pub fn build(self) -> Result<CloudWatchLogsExporter, ExporterConfigError> {
+        Ok(CloudWatchLogsExporter {
             log_group_name: self.log_group_name,
             log_stream_prefix: self.log_stream_prefix,
             region: self.region,
             max_record_size_bytes: self.max_record_size_bytes,
             client: tokio::sync::OnceCell::new_with(self.client),
             created_streams: Mutex::new(HashSet::new()),
-        }
+        })
     }
 }
 
@@ -268,6 +275,7 @@ impl TelemetryExporter for CloudWatchLogsExporter {
 }
 
 #[cfg(test)]
+#[expect(clippy::expect_used, reason = "a test fails by panicking")]
 mod tests {
     use super::*;
     use crate::render::tests::{op, record};
@@ -298,7 +306,8 @@ mod tests {
     fn stream_names_are_per_utc_day() {
         let exporter = CloudWatchLogsExporter::builder("g")
             .log_stream_prefix("p/")
-            .build();
+            .build()
+            .expect("built");
         // 2024-02-29T23:59:59.999Z
         assert_eq!(exporter.stream_name(1_709_251_199_999), "p/2024/02/29");
         assert_eq!(exporter.stream_name(1_709_251_200_000), "p/2024/03/01");
@@ -309,13 +318,15 @@ mod tests {
         let exporter = CloudWatchLogsExporter::builder("g")
             .region("us-west-2")
             .max_record_size_bytes(10)
-            .build();
+            .build()
+            .expect("built");
         assert_eq!(exporter.max_record_size_bytes(), Some(10));
         assert_eq!(exporter.operations_format(), OperationsFormat::ByName);
         assert_eq!(exporter.region.as_deref(), Some("us-west-2"));
         assert_eq!(
             CloudWatchLogsExporter::builder("g")
                 .build()
+                .expect("built")
                 .max_record_size_bytes(),
             Some(256_000)
         );
@@ -343,7 +354,8 @@ mod tests {
         let client = mock_client!(aws_sdk_cloudwatchlogs, RuleMode::MatchAny, [&create, &put]);
         let exporter = CloudWatchLogsExporter::builder("group")
             .client(client)
-            .build();
+            .build()
+            .expect("built");
 
         let r = record(vec![op("a", "SUCCEEDED")]);
         assert!(exporter.put(&r, NOON_MS).await.is_ok());
@@ -369,7 +381,8 @@ mod tests {
         let client = mock_client!(aws_sdk_cloudwatchlogs, RuleMode::MatchAny, [&create, &put]);
         let exporter = CloudWatchLogsExporter::builder("group")
             .client(client)
-            .build();
+            .build()
+            .expect("built");
 
         assert!(exporter.export(&record(Vec::new())).await.is_ok());
         assert_eq!(put.num_calls(), 1);
@@ -387,7 +400,8 @@ mod tests {
         let client = mock_client!(aws_sdk_cloudwatchlogs, RuleMode::MatchAny, [&create, &put]);
         let exporter = CloudWatchLogsExporter::builder("group")
             .client(client)
-            .build();
+            .build()
+            .expect("built");
 
         let r = record(Vec::new());
         assert!(exporter.put(&r, NOON_MS).await.is_ok());
@@ -408,7 +422,8 @@ mod tests {
         let client = mock_client!(aws_sdk_cloudwatchlogs, RuleMode::MatchAny, [&create, &put]);
         let exporter = CloudWatchLogsExporter::builder("group")
             .client(client)
-            .build();
+            .build()
+            .expect("built");
 
         let r = record(Vec::new());
         let error = error_text(exporter.export(&r).await);
@@ -445,7 +460,8 @@ mod tests {
         let client = mock_client!(aws_sdk_cloudwatchlogs, RuleMode::MatchAny, [&create, &put]);
         let exporter = CloudWatchLogsExporter::builder("group")
             .client(client)
-            .build();
+            .build()
+            .expect("built");
 
         let r = record(Vec::new());
         assert!(exporter.put(&r, NOON_MS).await.is_ok());
@@ -475,7 +491,8 @@ mod tests {
         let client = mock_client!(aws_sdk_cloudwatchlogs, RuleMode::MatchAny, [&create, &put]);
         let exporter = CloudWatchLogsExporter::builder("group")
             .client(client)
-            .build();
+            .build()
+            .expect("built");
 
         let r = record(Vec::new());
         assert!(exporter.export(&r).await.is_err());
@@ -492,7 +509,8 @@ mod tests {
         let client = mock_client!(aws_sdk_cloudwatchlogs, RuleMode::MatchAny, [&create, &put]);
         let exporter = CloudWatchLogsExporter::builder("group")
             .client(client)
-            .build();
+            .build()
+            .expect("built");
 
         let error = error_text(exporter.export(&record(Vec::new())).await);
         assert!(error.starts_with("PutLogEvents failed: "), "{error}");
@@ -513,7 +531,8 @@ mod tests {
         let client = mock_client!(aws_sdk_cloudwatchlogs, RuleMode::MatchAny, [&create, &put]);
         let exporter = CloudWatchLogsExporter::builder("group")
             .client(client)
-            .build();
+            .build()
+            .expect("built");
 
         let error = error_text(exporter.export(&record(Vec::new())).await);
         assert!(error.starts_with("PutLogEvents failed: "), "{error}");
@@ -538,7 +557,8 @@ mod tests {
         let client = mock_client!(aws_sdk_cloudwatchlogs, RuleMode::MatchAny, [&create, &put]);
         let exporter = CloudWatchLogsExporter::builder("group")
             .client(client)
-            .build();
+            .build()
+            .expect("built");
 
         let error = error_text(exporter.export(&record(Vec::new())).await);
         assert!(
@@ -557,7 +577,8 @@ mod tests {
     async fn builds_a_client_from_the_default_chain() {
         let exporter = CloudWatchLogsExporter::builder("group")
             .region("eu-west-1")
-            .build();
+            .build()
+            .expect("built");
         let client = exporter.client().await;
         assert_eq!(
             client.config().region().map(ToString::to_string).as_deref(),

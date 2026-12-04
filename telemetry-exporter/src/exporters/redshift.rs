@@ -5,6 +5,7 @@ use aws_sdk_redshiftdata::Client;
 use aws_sdk_redshiftdata::types::SqlParameter;
 
 use super::call_error::call_error;
+use crate::error::ExporterConfigError;
 use crate::exporter::{ExportFuture, TelemetryExporter};
 use crate::record::{ExecutionStatus, TelemetryRecord};
 use crate::render::{OperationsFormat, render_json};
@@ -247,14 +248,13 @@ fn is_identifier(name: &str) -> bool {
 
 /// Checks that `name` is an identifier. `what` names the option in the
 /// error.
-fn check_identifier(what: &str, name: &str) -> Result<(), BoxError> {
+fn check_identifier(what: &str, name: &str) -> Result<(), ExporterConfigError> {
     if is_identifier(name) {
         Ok(())
     } else {
-        Err(format!(
-            "invalid {what} {name:?}: use only letters, digits and underscores, and do not start with a digit"
-        )
-        .into())
+        Err(ExporterConfigError::new(format!(
+            "RedshiftExporter: invalid {what} {name:?}: use only letters, digits and underscores, and do not start with a digit"
+        )))
     }
 }
 
@@ -352,10 +352,12 @@ impl RedshiftExporterBuilder {
     /// Returns an error when neither a workgroup name nor a cluster
     /// identifier is set, or when the table or schema name is not a SQL
     /// identifier.
-    pub fn build(self) -> Result<RedshiftExporter, BoxError> {
+    pub fn build(self) -> Result<RedshiftExporter, ExporterConfigError> {
         let named = |value: &Option<String>| value.as_deref().is_some_and(|v| !v.is_empty());
         if !named(&self.workgroup_name) && !named(&self.cluster_identifier) {
-            return Err("RedshiftExporter needs a workgroup_name or a cluster_identifier".into());
+            return Err(ExporterConfigError::new(
+                "RedshiftExporter needs a workgroup_name or a cluster_identifier",
+            ));
         }
         check_identifier("table", &self.table)?;
         check_identifier("schema", &self.schema)?;
@@ -401,6 +403,7 @@ mod tests {
     use aws_sdk_redshiftdata::types::error::ValidationException;
     use aws_smithy_mocks::{RuleMode, mock, mock_client};
     use std::collections::HashMap;
+    use std::fmt;
 
     fn exporter() -> RedshiftExporter {
         RedshiftExporter::builder("dev")
@@ -417,7 +420,7 @@ mod tests {
             .map(|(_, v)| v.as_str())
     }
 
-    fn error_text<T>(result: Result<T, BoxError>) -> String {
+    fn error_text<T, E: fmt::Display>(result: Result<T, E>) -> String {
         result.err().map(|e| e.to_string()).unwrap_or_default()
     }
 

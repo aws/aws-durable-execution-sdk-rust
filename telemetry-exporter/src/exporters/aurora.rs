@@ -5,6 +5,7 @@ use aws_sdk_rdsdata::Client;
 use aws_sdk_rdsdata::types::{Field, SqlParameter};
 
 use super::call_error::call_error;
+use crate::error::ExporterConfigError;
 use crate::exporter::{ExportFuture, TelemetryExporter};
 use crate::record::{ExecutionStatus, TelemetryRecord};
 use crate::render::{OperationsFormat, render_json};
@@ -294,13 +295,12 @@ impl AuroraExporterBuilder {
     ///
     /// Returns an error when the table name is not a valid identifier. The
     /// error names the table.
-    pub fn build(self) -> Result<AuroraExporter, BoxError> {
+    pub fn build(self) -> Result<AuroraExporter, ExporterConfigError> {
         if !is_valid_identifier(&self.table) {
-            return Err(format!(
-                "Invalid SQL identifier: \"{}\". Only letters, digits, and underscores are allowed, and the first character cannot be a digit.",
+            return Err(ExporterConfigError::new(format!(
+                "AuroraExporter: Invalid SQL identifier: \"{}\". Only letters, digits, and underscores are allowed, and the first character cannot be a digit.",
                 self.table
-            )
-            .into());
+            )));
         }
         Ok(AuroraExporter {
             resource_arn: self.resource_arn,
