@@ -172,7 +172,9 @@ impl EventBridgeExporterBuilder {
         self
     }
 
-    /// Uses `client` instead of building one from the default chain.
+    /// Sets the client the exporter sends events with. Without it, the
+    /// exporter creates a client on first use from the default credential
+    /// and region providers.
     ///
     /// The parameter type is re-exported at the crate root as
     /// [`EventBridgeClient`](crate::EventBridgeClient), so callers can
