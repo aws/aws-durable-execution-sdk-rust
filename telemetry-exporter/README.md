@@ -49,6 +49,7 @@ standard output. Lambda sends standard output to the function's log group.
 | `CloudWatchLogsExporter` | `cloudwatch-logs` | An existing log group you choose, one stream per UTC day | `logs:CreateLogStream`, `logs:PutLogEvents` |
 | `DynamoDbExporter` | `dynamodb` | A `DynamoDB` table you choose, one item per record | `dynamodb:PutItem` |
 | `FirehoseExporter` | `firehose` | A Firehose delivery stream you choose, one newline-terminated JSON record per call | `firehose:PutRecord` |
+| `HttpExporter` | `http` | An HTTP or HTTPS endpoint, one `POST` or `PUT` per record | None |
 | `S3Exporter` | `s3` | A bucket you choose, one object per execution | `s3:PutObject` |
 | `SqsExporter` | `sqs` | An SQS queue you choose, one message per record | `sqs:SendMessage` |
 
@@ -65,7 +66,7 @@ is behind its own feature, so a build compiles only the clients of the
 exporters it enables. To use an exporter, enable its feature:
 
 ```toml
-aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["cloudwatch-logs", "dynamodb", "firehose", "s3", "sqs"] }
+aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["cloudwatch-logs", "dynamodb", "firehose", "http", "s3", "sqs"] }
 ```
 
 `DynamoDbExporter` writes each record as one item. The item has the
@@ -77,18 +78,34 @@ table then has only the partition key, and each record replaces the
 previous record of the same execution. `partition_key` and `sort_key`
 rename the attributes.
 
+`HttpExporter` sends each record as a JSON body. It has these builder
+methods:
+
+| Builder method | Default | Effect |
+| --- | --- | --- |
+| `method` | `HttpMethod::Post` | `Post` or `Put`. |
+| `header` | `Content-Type: application/json` | Adds a header. A header with the same name, ignoring case, replaces an earlier one, including the default `Content-Type`. |
+| `timeout_ms` | `10000` | Fails a request that does not finish in this time. |
+| `operations_format` | `OperationsFormat::Array` | `Array` sends `operations`. `ByName` sends `operationsByName`. |
+| `max_record_size_bytes` | No limit | Truncates a larger record before sending. |
+
+The endpoint must answer with a status from 200 to 299. Any other status is
+an export error that names the status. The exporter follows no redirects and
+does not retry.
+
 `LambdaLogExporter`, `CloudWatchLogsExporter` and `DynamoDbExporter` write
 the `operationsByName` form of the record. `S3Exporter` writes the
-`operations` array. `SqsExporter` and `FirehoseExporter` write the
-`operations` array by default, and each builder's `operations_format`
-method changes that. `DynamoDbExporter` truncates a record larger than
-400,000 bytes by default. `FirehoseExporter` truncates a record larger
-than 1,000,000 bytes by default. `S3Exporter` truncates a record larger
-than 5,000,000 bytes by default. Each other exporter truncates a record
-larger than 256,000 bytes by default. Truncation drops operation results
-first, then whole operations, then the input, then the output. A
-truncated record carries `truncated: true` and the counts of what it
-dropped.
+`operations` array. `SqsExporter`, `FirehoseExporter` and `HttpExporter`
+write the `operations` array by default, and each builder's
+`operations_format` method changes that. `DynamoDbExporter` truncates a
+record larger than 400,000 bytes by default. `FirehoseExporter` truncates
+a record larger than 1,000,000 bytes by default. `S3Exporter` truncates a
+record larger than 5,000,000 bytes by default. `HttpExporter` does not
+truncate unless you set `max_record_size_bytes`. Each other exporter
+truncates a record larger than 256,000 bytes by default. Truncation drops
+operation results first, then whole operations, then the input, then the
+output. A truncated record carries `truncated: true` and the counts of
+what it dropped.
 
 Each size check serializes the whole record. So truncation does not check
 the size after every drop. Each phase binary searches the number of
@@ -157,8 +174,9 @@ let telemetry = DurableExecutionTelemetry::builder()
 The crate is its own cargo workspace. The SDK's dependency allowlist does
 not include the AWS service clients the exporters use
 (`aws-sdk-cloudwatchlogs`, `aws-sdk-dynamodb`, `aws-sdk-firehose`,
-`aws-sdk-s3`, `aws-sdk-sqs`), so the crate is not a member of the root
-workspace. `make workspaces WORKSPACES=telemetry-exporter` checks the
+`aws-sdk-s3`, `aws-sdk-sqs`) or the `aws-smithy` HTTP crates, so the crate
+is not a member of the root workspace.
+`make workspaces WORKSPACES=telemetry-exporter` checks the
 formatting, builds, lints, runs the tests and builds the docs. It lints,
 tests and builds the docs twice: with no feature and with every feature.
 It also lints once for each feature alone.

@@ -14,6 +14,8 @@ mod cloudwatch_logs;
 mod dynamodb;
 #[cfg(feature = "firehose")]
 mod firehose;
+#[cfg(feature = "http")]
+mod http;
 mod lambda_log;
 #[cfg(feature = "s3")]
 mod s3;
@@ -26,6 +28,8 @@ pub use cloudwatch_logs::{CloudWatchLogsExporter, CloudWatchLogsExporterBuilder}
 pub use dynamodb::{DynamoDbExporter, DynamoDbExporterBuilder};
 #[cfg(feature = "firehose")]
 pub use firehose::{FirehoseExporter, FirehoseExporterBuilder};
+#[cfg(feature = "http")]
+pub use http::{HttpExporter, HttpExporterBuilder, HttpMethod};
 pub use lambda_log::LambdaLogExporter;
 #[cfg(feature = "s3")]
 pub use s3::{S3Exporter, S3ExporterBuilder, S3Partitioning};

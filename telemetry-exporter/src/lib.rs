@@ -46,6 +46,7 @@
 //! | `cloudwatch-logs` | `CloudWatchLogsExporter`, which writes to a log group of your choice |
 //! | `dynamodb` | `DynamoDbExporter`, which writes each record as an item of a table |
 //! | `firehose` | `FirehoseExporter`, which sends each record to a Firehose delivery stream |
+//! | `http` | `HttpExporter`, which sends each record to an HTTP endpoint |
 //! | `s3` | `S3Exporter`, which writes one object per execution to a bucket |
 //! | `sqs` | `SqsExporter`, which sends each record to an SQS queue |
 
@@ -60,6 +61,8 @@ mod config;
 mod contain;
 mod exporter;
 mod exporters;
+#[cfg(feature = "http-client")]
+mod http;
 mod plugin;
 mod record;
 mod render;
@@ -78,6 +81,8 @@ pub use exporters::{DEFAULT_MAX_RECORD_SIZE_BYTES, LambdaLogExporter};
 pub use exporters::{DynamoDbExporter, DynamoDbExporterBuilder};
 #[cfg(feature = "firehose")]
 pub use exporters::{FirehoseExporter, FirehoseExporterBuilder};
+#[cfg(feature = "http")]
+pub use exporters::{HttpExporter, HttpExporterBuilder, HttpMethod};
 #[cfg(feature = "s3")]
 pub use exporters::{S3Exporter, S3ExporterBuilder, S3Partitioning};
 #[cfg(feature = "sqs")]
