@@ -4,8 +4,8 @@
 # (scripts/check-direct-deps.sh) covers every root member, and this crate's
 # exporter features depend on AWS service clients
 # (aws-sdk-cloudwatchlogs, aws-sdk-dynamodb, aws-sdk-firehose, aws-sdk-s3,
-# aws-sdk-sqs), which are not on that list. A separate workspace keeps the
-# SDK's dependency graph unchanged.
+# aws-sdk-sqs) and the aws-smithy HTTP crates, which are not on that list. A
+# separate workspace keeps the SDK's dependency graph unchanged.
 members = ["."]
 resolver = "2"
 
@@ -57,6 +57,17 @@ cloudwatch-logs = ["dep:aws-config", "dep:aws-sdk-cloudwatchlogs", "dep:aws-smit
 dynamodb = ["dep:aws-config", "dep:aws-sdk-dynamodb", "dep:aws-smithy-types"]
 # Enables `FirehoseExporter`.
 firehose = ["dep:aws-config", "dep:aws-sdk-firehose", "dep:aws-smithy-types"]
+# Enables `HttpExporter`.
+http = ["http-client"]
+# Compiles the private HTTP sender in `src/http.rs`. It is not part of the
+# public API. An exporter that sends HTTP requests lists this feature, and no
+# other change enables the sender.
+http-client = [
+    "dep:aws-smithy-http-client",
+    "dep:aws-smithy-runtime-api",
+    "dep:aws-smithy-types",
+    "tokio/time",
+]
 # Enables `S3Exporter`.
 s3 = ["dep:aws-config", "dep:aws-sdk-s3", "dep:aws-smithy-types"]
 # Enables `SqsExporter`.
@@ -95,7 +106,19 @@ aws-sdk-sqs = { version = "1", optional = true, default-features = false, featur
     "default-https-client",
     "rt-tokio",
 ] }
+# The HTTP sender uses the same TLS stack as the AWS crates above:
+# `rustls` with `aws-lc`, the stack that their `default-https-client`
+# feature selects.
+aws-smithy-http-client = { version = "1", optional = true, default-features = false, features = [
+    "rustls-aws-lc",
+    "rt-tokio",
+] }
+aws-smithy-runtime-api = { version = "1", optional = true, default-features = false, features = [
+    "client",
+    "http-1x",
+] }
 # The shared `call_error` formats a service error with `DisplayErrorContext`.
+# The HTTP sender uses the request body and byte stream types.
 aws-smithy-types = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -130,4 +153,4 @@ aws-smithy-mocks = "0.3"
 # Installs a test's tracing subscriber so that it receives an event
 # whichever thread reached the event's callsite first.
 test-tracing = { path = "../test-support/test-tracing" }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
