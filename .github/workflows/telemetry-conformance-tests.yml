@@ -47,6 +47,12 @@ on:
         type: string
         default: ""
 
+# A new run for a branch cancels the earlier run for that branch. So a pull
+# request tests only its latest commit.
+concurrency:
+  group: ${{ github.head_ref || github.ref_name || github.run_id }}-telemetry-conformance
+  cancel-in-progress: true
+
 permissions: {}
 
 jobs:
