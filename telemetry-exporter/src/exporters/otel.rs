@@ -261,7 +261,8 @@ impl OtelExporterBuilder {
     pub fn build(self) -> Result<OtelExporter, ExporterConfigError> {
         if self.protocol != OtlpProtocol::HttpJson {
             return Err(ExporterConfigError::new(
-                "OtelExporter: http/protobuf is not supported. Use http/json.",
+                "OtelExporter",
+                "http/protobuf is not supported. Use http/json.",
             ));
         }
         let timeout = self.timeout;
@@ -273,7 +274,7 @@ impl OtelExporterBuilder {
             sender: HttpSender::new(timeout),
         };
         check_request("POST", &exporter.endpoint, &exporter.request_headers())
-            .map_err(|error| ExporterConfigError::new(format!("OtelExporter: {error}")))?;
+            .map_err(|error| ExporterConfigError::new("OtelExporter", error))?;
         Ok(exporter)
     }
 }

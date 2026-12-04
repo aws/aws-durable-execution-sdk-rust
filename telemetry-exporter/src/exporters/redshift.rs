@@ -252,9 +252,12 @@ fn check_identifier(what: &str, name: &str) -> Result<(), ExporterConfigError> {
     if is_identifier(name) {
         Ok(())
     } else {
-        Err(ExporterConfigError::new(format!(
-            "RedshiftExporter: invalid {what} {name:?}: use only letters, digits and underscores, and do not start with a digit"
-        )))
+        Err(ExporterConfigError::new(
+            "RedshiftExporter",
+            format!(
+                "invalid {what} {name:?}: use only letters, digits and underscores, and do not start with a digit"
+            ),
+        ))
     }
 }
 
@@ -356,7 +359,8 @@ impl RedshiftExporterBuilder {
         let named = |value: &Option<String>| value.as_deref().is_some_and(|v| !v.is_empty());
         if !named(&self.workgroup_name) && !named(&self.cluster_identifier) {
             return Err(ExporterConfigError::new(
-                "RedshiftExporter needs a workgroup_name or a cluster_identifier",
+                "RedshiftExporter",
+                "set a workgroup_name or a cluster_identifier",
             ));
         }
         check_identifier("table", &self.table)?;
@@ -479,7 +483,8 @@ mod tests {
                 .table(bad)
                 .build();
             assert!(
-                error_text(table).contains("invalid table"),
+                error_text(table)
+                    .starts_with("invalid exporter configuration: RedshiftExporter: invalid table"),
                 "table {bad:?} was accepted"
             );
             let schema = RedshiftExporter::builder("dev")
@@ -487,7 +492,9 @@ mod tests {
                 .schema(bad)
                 .build();
             assert!(
-                error_text(schema).contains("invalid schema"),
+                error_text(schema).starts_with(
+                    "invalid exporter configuration: RedshiftExporter: invalid schema"
+                ),
                 "schema {bad:?} was accepted"
             );
         }

@@ -297,10 +297,13 @@ impl AuroraExporterBuilder {
     /// error names the table.
     pub fn build(self) -> Result<AuroraExporter, ExporterConfigError> {
         if !is_valid_identifier(&self.table) {
-            return Err(ExporterConfigError::new(format!(
-                "AuroraExporter: Invalid SQL identifier: \"{}\". Only letters, digits, and underscores are allowed, and the first character cannot be a digit.",
-                self.table
-            )));
+            return Err(ExporterConfigError::new(
+                "AuroraExporter",
+                format!(
+                    "Invalid SQL identifier: \"{}\". Only letters, digits, and underscores are allowed, and the first character cannot be a digit.",
+                    self.table
+                ),
+            ));
         }
         Ok(AuroraExporter {
             resource_arn: self.resource_arn,
@@ -416,7 +419,12 @@ mod tests {
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
-        assert!(error.contains("Invalid SQL identifier"), "{error}");
+        assert!(
+            error.starts_with(
+                "invalid exporter configuration: AuroraExporter: Invalid SQL identifier"
+            ),
+            "{error}"
+        );
         assert!(error.contains("t; DROP TABLE x"), "{error}");
     }
 

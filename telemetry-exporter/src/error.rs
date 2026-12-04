@@ -30,17 +30,30 @@ use std::fmt;
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ExporterConfigError {
+    exporter: &'static str,
     message: String,
 }
 
 impl ExporterConfigError {
-    /// An error whose `Display` text ends with `message`.
-    #[allow(
-        dead_code,
-        reason = "only the builders call it, and a build with no exporter feature compiles no builder"
+    /// An error of the builder of `exporter`. `exporter` is the type name
+    /// of the exporter. The `Display` text names it, then gives `message`.
+    #[cfg_attr(
+        not(any(
+            test,
+            feature = "aurora",
+            feature = "http",
+            feature = "opensearch",
+            feature = "otel",
+            feature = "redshift"
+        )),
+        expect(
+            dead_code,
+            reason = "only a builder that checks its configuration calls it, and this build compiles none"
+        )
     )]
-    pub(crate) fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(exporter: &'static str, message: impl Into<String>) -> Self {
         Self {
+            exporter,
             message: message.into(),
         }
     }
@@ -50,8 +63,8 @@ impl fmt::Display for ExporterConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "invalid exporter configuration: {}",
-            self.message
+            "invalid exporter configuration: {}: {}",
+            self.exporter, self.message
         )
     }
 }
@@ -63,8 +76,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn display_names_the_configuration_and_the_message() {
-        let error = ExporterConfigError::new("HttpExporter: invalid URL");
+    fn display_names_the_exporter_and_the_message() {
+        let error = ExporterConfigError::new("HttpExporter", "invalid URL");
         assert_eq!(
             error.to_string(),
             "invalid exporter configuration: HttpExporter: invalid URL"
@@ -73,7 +86,7 @@ mod tests {
 
     #[test]
     fn converts_to_a_boxed_error_that_is_send_and_sync() {
-        let boxed: aws_durable_execution_sdk::BoxError = ExporterConfigError::new("x").into();
-        assert_eq!(boxed.to_string(), "invalid exporter configuration: x");
+        let boxed: aws_durable_execution_sdk::BoxError = ExporterConfigError::new("X", "y").into();
+        assert_eq!(boxed.to_string(), "invalid exporter configuration: X: y");
     }
 }

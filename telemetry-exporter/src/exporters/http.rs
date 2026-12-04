@@ -197,7 +197,7 @@ impl HttpExporterBuilder {
             &exporter.url,
             &exporter.request_headers(),
         )
-        .map_err(|error| ExporterConfigError::new(format!("HttpExporter: {error}")))?;
+        .map_err(|error| ExporterConfigError::new("HttpExporter", error))?;
         Ok(exporter)
     }
 }

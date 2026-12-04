@@ -381,7 +381,7 @@ impl OpenSearchExporterBuilder {
         // which `document_url` percent-encodes. So the URL with an empty id
         // parses when the URL of each record parses.
         check_request("PUT", &exporter.document_url(""), &[])
-            .map_err(|error| ExporterConfigError::new(format!("OpenSearchExporter: {error}")))?;
+            .map_err(|error| ExporterConfigError::new("OpenSearchExporter", error))?;
         Ok(exporter)
     }
 }

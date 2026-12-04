@@ -158,13 +158,10 @@ fn build_request(
     Ok(request)
 }
 
-/// Whether `url` starts with `http://` or `https://`, ignoring case, and
-/// has text after it.
+/// Whether `url` starts with `http://` or `https://`, ignoring case.
 fn has_http_scheme(url: &str) -> bool {
-    url.split_once("://").is_some_and(|(scheme, rest)| {
-        (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-            && !rest.is_empty()
-            && !rest.starts_with('/')
+    url.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
     })
 }
 
@@ -427,6 +424,12 @@ pub(crate) mod tests {
         let error = check_request("POST", "http://exa mple/", &[]).unwrap_err();
         assert!(error.starts_with("invalid URL: "), "{error}");
         assert!(!error.contains("exa mple"), "{error}");
+        // A URL with a scheme and no host does not parse.
+        for url in ["http://", "http:///path", "https://?q"] {
+            let error = check_request("POST", url, &[]).unwrap_err();
+            assert!(error.starts_with("invalid URL: "), "{url}: {error}");
+            assert!(!error.contains("must start with"), "{url}: {error}");
+        }
     }
 
     #[test]
