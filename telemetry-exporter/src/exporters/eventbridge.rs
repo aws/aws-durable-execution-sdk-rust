@@ -153,9 +153,7 @@ impl EventBridgeExporterBuilder {
     }
 
     /// Sets the largest record, in bytes, before truncation. The default
-    /// is 256,000, which fits the 256 KB limit of one `PutEvents` entry.
-    /// The service also counts the entry's other fields toward that limit,
-    /// so a limit close to the maximum can still be rejected.
+    /// is 256,000.
     pub fn max_record_size_bytes(mut self, max: usize) -> Self {
         self.max_record_size_bytes = max;
         self
