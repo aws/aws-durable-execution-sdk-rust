@@ -1,8 +1,8 @@
 //! Sends one HTTP request and returns the status and the response body.
 //!
 //! An exporter that sends HTTP requests uses [`HttpSender`]. The module is
-//! compiled when the `http-client` feature is on. Every feature that
-//! enables an HTTP exporter lists `http-client`.
+//! compiled when the `__http-client` feature is on. Every feature that
+//! enables an HTTP exporter lists `__http-client`.
 
 use std::error::Error;
 use std::sync::OnceLock;

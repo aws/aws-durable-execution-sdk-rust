@@ -24,8 +24,8 @@ const DEFAULT_INDEX_NAME: &str = "durable-execution-telemetry";
 /// before it sends the record.
 const OPENSEARCH_DEFAULT_MAX_RECORD_SIZE_BYTES: usize = 10_000_000;
 
-/// The default request timeout, in milliseconds.
-const DEFAULT_TIMEOUT_MS: u64 = 10_000;
+/// The default request timeout.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The most characters of a response body that an error message includes.
 const MAX_ERROR_BODY_CHARS: usize = 500;
@@ -105,7 +105,7 @@ pub struct OpenSearchExporterBuilder {
     index_name: String,
     region: Option<String>,
     auth: Auth,
-    timeout_ms: u64,
+    timeout: Duration,
     max_record_size_bytes: usize,
 }
 
@@ -119,7 +119,7 @@ impl OpenSearchExporter {
             index_name: DEFAULT_INDEX_NAME.to_owned(),
             region: None,
             auth: Auth::SigV4,
-            timeout_ms: DEFAULT_TIMEOUT_MS,
+            timeout: DEFAULT_TIMEOUT,
             max_record_size_bytes: OPENSEARCH_DEFAULT_MAX_RECORD_SIZE_BYTES,
         }
     }
@@ -343,9 +343,9 @@ impl OpenSearchExporterBuilder {
         self
     }
 
-    /// Sets the request timeout in milliseconds. The default is 10,000.
-    pub fn timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.timeout_ms = timeout_ms;
+    /// Sets the request timeout. The default is 10 seconds.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
         self
     }
 
@@ -374,7 +374,7 @@ impl OpenSearchExporterBuilder {
             region: self.region,
             auth: self.auth,
             max_record_size_bytes: self.max_record_size_bytes,
-            sender: HttpSender::new(Duration::from_millis(self.timeout_ms)),
+            sender: HttpSender::new(self.timeout),
             config: tokio::sync::OnceCell::new(),
         };
         // The document URL of each record differs only in the document id,
@@ -530,7 +530,7 @@ mod tests {
             .index_name("idx")
             .region("eu-west-1")
             .basic_auth("user", &password)
-            .timeout_ms(250)
+            .timeout(Duration::from_millis(250))
             .max_record_size_bytes(99)
             .build()
             .expect("built");
@@ -776,7 +776,7 @@ mod tests {
         let (url, _server) = serve_once(Reply::Silent).await;
         let exporter = OpenSearchExporter::builder(endpoint_of(&url))
             .basic_auth("u", password())
-            .timeout_ms(50)
+            .timeout(Duration::from_millis(50))
             .build()
             .expect("built");
         let error = exporter

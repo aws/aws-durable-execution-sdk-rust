@@ -68,7 +68,7 @@ mod contain;
 mod error;
 mod exporter;
 mod exporters;
-#[cfg(feature = "http-client")]
+#[cfg(feature = "__http-client")]
 mod http;
 mod plugin;
 mod record;

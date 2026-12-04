@@ -10,14 +10,15 @@ use crate::http::{HttpSender, check_request};
 use crate::record::TelemetryRecord;
 use crate::render::{OperationsFormat, render_json};
 
-/// The default request timeout, in milliseconds.
-const DEFAULT_TIMEOUT_MS: u64 = 10_000;
+/// The default request timeout.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The most characters of a response body that an error message includes.
 const MAX_ERROR_BODY_CHARS: usize = 200;
 
 /// The HTTP method of the request that carries a record.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum HttpMethod {
     /// `POST`. This is the default.
     #[default]
@@ -57,12 +58,14 @@ impl HttpMethod {
 /// # Examples
 ///
 /// ```no_run
+/// use std::time::Duration;
+///
 /// use aws_durable_execution_sdk_telemetry_exporter::{HttpExporter, HttpMethod};
 ///
 /// let exporter = HttpExporter::builder("https://example.com/telemetry")
 ///     .method(HttpMethod::Put)
 ///     .header("Authorization", "Bearer token")
-///     .timeout_ms(5_000)
+///     .timeout(Duration::from_secs(5))
 ///     .build()?;
 /// # drop(exporter);
 /// # Ok::<(), aws_durable_execution_sdk::BoxError>(())
@@ -84,7 +87,7 @@ pub struct HttpExporterBuilder {
     url: String,
     method: HttpMethod,
     headers: Vec<(String, String)>,
-    timeout_ms: u64,
+    timeout: Duration,
     operations_format: OperationsFormat,
     max_record_size_bytes: Option<usize>,
 }
@@ -96,7 +99,7 @@ impl HttpExporter {
             url: url.into(),
             method: HttpMethod::Post,
             headers: Vec::new(),
-            timeout_ms: DEFAULT_TIMEOUT_MS,
+            timeout: DEFAULT_TIMEOUT,
             operations_format: OperationsFormat::Array,
             max_record_size_bytes: None,
         }
@@ -151,9 +154,9 @@ impl HttpExporterBuilder {
         self
     }
 
-    /// Sets the request timeout in milliseconds. The default is 10,000.
-    pub fn timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.timeout_ms = timeout_ms;
+    /// Sets the request timeout. The default is 10 seconds.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
         self
     }
 
@@ -180,7 +183,7 @@ impl HttpExporterBuilder {
     /// start with `http://` or `https://`, or when a header name or value
     /// is invalid.
     pub fn build(self) -> Result<HttpExporter, ExporterConfigError> {
-        let timeout = Duration::from_millis(self.timeout_ms);
+        let timeout = self.timeout;
         let exporter = HttpExporter {
             url: self.url,
             method: self.method,
@@ -246,7 +249,7 @@ mod tests {
         let exporter = HttpExporter::builder("http://x/")
             .method(HttpMethod::Put)
             .header("a", "1")
-            .timeout_ms(250)
+            .timeout(Duration::from_millis(250))
             .operations_format(OperationsFormat::ByName)
             .max_record_size_bytes(99)
             .build()
@@ -377,7 +380,7 @@ mod tests {
     async fn a_slow_endpoint_is_a_timeout_error() {
         let (url, _server) = serve_once(Reply::Silent).await;
         let exporter = HttpExporter::builder(url)
-            .timeout_ms(100)
+            .timeout(Duration::from_millis(100))
             .build()
             .expect("built");
         let error = exporter.export(&record(vec![])).await.unwrap_err();

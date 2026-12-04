@@ -119,7 +119,7 @@ methods:
 | --- | --- | --- |
 | `method` | `HttpMethod::Post` | `Post` or `Put`. |
 | `header` | `Content-Type: application/json` | Adds a header. A header with the same name, ignoring case, replaces an earlier one, including the default `Content-Type`. |
-| `timeout_ms` | `10000` | Fails a request that does not finish in this time. |
+| `timeout` | 10 seconds | Fails a request that does not finish in this time. |
 | `operations_format` | `OperationsFormat::Array` | `Array` sends `operations`. `ByName` sends `operationsByName`. |
 | `max_record_size_bytes` | No limit | Truncates a larger record before sending. |
 
@@ -137,7 +137,7 @@ It has these builder methods:
 | `index_name` | `durable-execution-telemetry` | The index to write to. |
 | `region` | The default region chain | The region of the `SigV4` signature. |
 | `basic_auth` | `SigV4` with the default credential chain and service name `es` | Sends HTTP basic authentication instead. |
-| `timeout_ms` | `10000` | Fails a request that does not finish in this time. |
+| `timeout` | 10 seconds | Fails a request that does not finish in this time. |
 | `max_record_size_bytes` | `10000000` | Truncates a larger record before sending. |
 
 The exporter does not create the index. Any status outside 200 to 299 is an
@@ -153,7 +153,7 @@ a string. The exporter supports JSON only: `build` returns an error for
 | --- | --- | --- |
 | `header` | `Content-Type: application/json` | Adds a header, for example an API key. A header with the same name, ignoring case, replaces an earlier one, including the default `Content-Type`. |
 | `protocol` | `OtlpProtocol::HttpJson` | `HttpProtobuf` makes `build` return an error. |
-| `timeout_ms` | `10000` | Fails a request that does not finish in this time. |
+| `timeout` | 10 seconds | Fails a request that does not finish in this time. |
 | `operations_format` | `OperationsFormat::Array` | `Array`, `ByName` or `Both` in the log body. |
 | `max_record_size_bytes` | `1000000` | Truncates a record whose whole request body is larger. `0` disables truncation. |
 
