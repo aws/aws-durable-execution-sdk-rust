@@ -65,4 +65,4 @@ pub use sqs::{SqsExporter, SqsExporterBuilder};
 
 /// The default record size limit of `LambdaLogExporter`,
 /// `CloudWatchLogsExporter`, `EventBridgeExporter` and `SqsExporter`.
-pub const DEFAULT_MAX_RECORD_SIZE_BYTES: usize = 256_000;
+pub(crate) const DEFAULT_MAX_RECORD_SIZE_BYTES: usize = 256_000;
