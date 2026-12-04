@@ -44,7 +44,8 @@ pub enum AuroraEngine {
 ///
 /// The exporter sends the time columns as ISO 8601 text that ends in `Z`,
 /// for example `2026-01-01T00:00:00.000Z`. The statement for MySQL does not
-/// convert the text. So a MySQL time column must accept that form.
+/// convert the text. So a MySQL time column must accept that form. A
+/// text column, for example `VARCHAR(30)`, accepts it.
 ///
 /// `record_json` holds the record with the `operations` array.
 ///
