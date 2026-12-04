@@ -50,6 +50,7 @@ standard output. Lambda sends standard output to the function's log group.
 | `DynamoDbExporter` | `dynamodb` | A `DynamoDB` table you choose, one item per record | `dynamodb:PutItem` |
 | `FirehoseExporter` | `firehose` | A Firehose delivery stream you choose, one newline-terminated JSON record per call | `firehose:PutRecord` |
 | `HttpExporter` | `http` | An HTTP or HTTPS endpoint, one `POST` or `PUT` per record | None |
+| `OpenSearchExporter` | `opensearch` | An Amazon OpenSearch Service index, one document per execution | `es:ESHttpPut` on the index (with the default `SigV4` authentication) |
 | `S3Exporter` | `s3` | A bucket you choose, one object per execution | `s3:PutObject` |
 | `SqsExporter` | `sqs` | An SQS queue you choose, one message per record | `sqs:SendMessage` |
 
@@ -66,7 +67,7 @@ is behind its own feature, so a build compiles only the clients of the
 exporters it enables. To use an exporter, enable its feature:
 
 ```toml
-aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["cloudwatch-logs", "dynamodb", "firehose", "http", "s3", "sqs"] }
+aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["cloudwatch-logs", "dynamodb", "firehose", "http", "opensearch", "s3", "sqs"] }
 ```
 
 `DynamoDbExporter` writes each record as one item. The item has the
@@ -93,19 +94,37 @@ The endpoint must answer with a status from 200 to 299. Any other status is
 an export error that names the status. The exporter follows no redirects and
 does not retry.
 
+`OpenSearchExporter` sends `PUT {endpoint}/{index}/_doc/{execution ARN}`
+with the `operations` array form of the record as the body. The ARN is
+percent-encoded. A later record of the same execution replaces the document.
+It has these builder methods:
+
+| Builder method | Default | Effect |
+| --- | --- | --- |
+| `index_name` | `durable-execution-telemetry` | The index to write to. |
+| `region` | The default region chain | The region of the `SigV4` signature. |
+| `basic_auth` | `SigV4` with the default credential chain and service name `es` | Sends HTTP basic authentication instead. |
+| `timeout_ms` | `10000` | Fails a request that does not finish in this time. |
+| `max_record_size_bytes` | `10000000` | Truncates a larger record before sending. |
+
+The exporter does not create the index. Any status outside 200 to 299 is an
+export error that names the status and includes the first 500 characters of
+the response body.
+
 `LambdaLogExporter`, `CloudWatchLogsExporter` and `DynamoDbExporter` write
-the `operationsByName` form of the record. `S3Exporter` writes the
-`operations` array. `SqsExporter`, `FirehoseExporter` and `HttpExporter`
-write the `operations` array by default, and each builder's
-`operations_format` method changes that. `DynamoDbExporter` truncates a
-record larger than 400,000 bytes by default. `FirehoseExporter` truncates
-a record larger than 1,000,000 bytes by default. `S3Exporter` truncates a
-record larger than 5,000,000 bytes by default. `HttpExporter` does not
-truncate unless you set `max_record_size_bytes`. Each other exporter
-truncates a record larger than 256,000 bytes by default. Truncation drops
-operation results first, then whole operations, then the input, then the
-output. A truncated record carries `truncated: true` and the counts of
-what it dropped.
+the `operationsByName` form of the record. `S3Exporter` and
+`OpenSearchExporter` write the `operations` array. `SqsExporter`,
+`FirehoseExporter` and `HttpExporter` write the `operations` array by
+default, and each builder's `operations_format` method changes that.
+`DynamoDbExporter` truncates a record larger than 400,000 bytes by default.
+`FirehoseExporter` truncates a record larger than 1,000,000 bytes by
+default. `S3Exporter` truncates a record larger than 5,000,000 bytes by
+default. `OpenSearchExporter` truncates a record larger than 10,000,000
+bytes by default. `HttpExporter` does not truncate unless you set
+`max_record_size_bytes`. Each other exporter truncates a record larger than
+256,000 bytes by default. Truncation drops operation results first, then
+whole operations, then the input, then the output. A truncated record
+carries `truncated: true` and the counts of what it dropped.
 
 Each size check serializes the whole record. So truncation does not check
 the size after every drop. Each phase binary searches the number of
@@ -174,8 +193,8 @@ let telemetry = DurableExecutionTelemetry::builder()
 The crate is its own cargo workspace. The SDK's dependency allowlist does
 not include the AWS service clients the exporters use
 (`aws-sdk-cloudwatchlogs`, `aws-sdk-dynamodb`, `aws-sdk-firehose`,
-`aws-sdk-s3`, `aws-sdk-sqs`) or the `aws-smithy` HTTP crates, so the crate
-is not a member of the root workspace.
+`aws-sdk-s3`, `aws-sdk-sqs`), `aws-sigv4` or the `aws-smithy` HTTP crates,
+so the crate is not a member of the root workspace.
 `make workspaces WORKSPACES=telemetry-exporter` checks the
 formatting, builds, lints, runs the tests and builds the docs. It lints,
 tests and builds the docs twice: with no feature and with every feature.

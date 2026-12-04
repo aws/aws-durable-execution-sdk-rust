@@ -47,6 +47,7 @@
 //! | `dynamodb` | `DynamoDbExporter`, which writes each record as an item of a table |
 //! | `firehose` | `FirehoseExporter`, which sends each record to a Firehose delivery stream |
 //! | `http` | `HttpExporter`, which sends each record to an HTTP endpoint |
+//! | `opensearch` | `OpenSearchExporter`, which indexes each record in Amazon `OpenSearch` Service |
 //! | `s3` | `S3Exporter`, which writes one object per execution to a bucket |
 //! | `sqs` | `SqsExporter`, which sends each record to an SQS queue |
 
@@ -83,6 +84,8 @@ pub use exporters::{DynamoDbExporter, DynamoDbExporterBuilder};
 pub use exporters::{FirehoseExporter, FirehoseExporterBuilder};
 #[cfg(feature = "http")]
 pub use exporters::{HttpExporter, HttpExporterBuilder, HttpMethod};
+#[cfg(feature = "opensearch")]
+pub use exporters::{OpenSearchExporter, OpenSearchExporterBuilder};
 #[cfg(feature = "s3")]
 pub use exporters::{S3Exporter, S3ExporterBuilder, S3Partitioning};
 #[cfg(feature = "sqs")]

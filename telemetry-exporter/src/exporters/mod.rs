@@ -17,6 +17,8 @@ mod firehose;
 #[cfg(feature = "http")]
 mod http;
 mod lambda_log;
+#[cfg(feature = "opensearch")]
+mod opensearch;
 #[cfg(feature = "s3")]
 mod s3;
 #[cfg(feature = "sqs")]
@@ -31,6 +33,8 @@ pub use firehose::{FirehoseExporter, FirehoseExporterBuilder};
 #[cfg(feature = "http")]
 pub use http::{HttpExporter, HttpExporterBuilder, HttpMethod};
 pub use lambda_log::LambdaLogExporter;
+#[cfg(feature = "opensearch")]
+pub use opensearch::{OpenSearchExporter, OpenSearchExporterBuilder};
 #[cfg(feature = "s3")]
 pub use s3::{S3Exporter, S3ExporterBuilder, S3Partitioning};
 #[cfg(feature = "sqs")]
