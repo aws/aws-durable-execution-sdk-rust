@@ -48,9 +48,9 @@ unsafe_code = "forbid"
 [lints]
 workspace = true
 
-# An exporter that needs a service client is behind its own feature, and no
-# feature is on by default. So a build compiles a service client only for
-# an exporter that the build enables.
+# An exporter that needs a service client or an extra tokio feature is
+# behind its own feature, and no feature is on by default. So a build
+# compiles only the dependencies of the exporters that it enables.
 [features]
 # Enables `CloudWatchLogsExporter`.
 cloudwatch-logs = ["dep:aws-config", "dep:aws-sdk-cloudwatchlogs", "dep:aws-smithy-types"]
@@ -58,6 +58,9 @@ cloudwatch-logs = ["dep:aws-config", "dep:aws-sdk-cloudwatchlogs", "dep:aws-smit
 dynamodb = ["dep:aws-config", "dep:aws-sdk-dynamodb", "dep:aws-smithy-types"]
 # Enables `EventBridgeExporter`.
 eventbridge = ["dep:aws-config", "dep:aws-sdk-eventbridge", "dep:aws-smithy-types"]
+# Enables `FileExporter`. It uses the async file system calls and the
+# async write methods of tokio.
+file = ["tokio/fs", "tokio/io-util"]
 # Enables `FirehoseExporter`.
 firehose = ["dep:aws-config", "dep:aws-sdk-firehose", "dep:aws-smithy-types"]
 # Enables `HttpExporter`.

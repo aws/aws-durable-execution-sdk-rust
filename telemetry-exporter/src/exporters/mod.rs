@@ -16,6 +16,8 @@ mod cloudwatch_logs;
 mod dynamodb;
 #[cfg(feature = "eventbridge")]
 mod eventbridge;
+#[cfg(feature = "file")]
+mod file;
 #[cfg(feature = "firehose")]
 mod firehose;
 #[cfg(feature = "http")]
@@ -34,6 +36,8 @@ pub use cloudwatch_logs::{CloudWatchLogsExporter, CloudWatchLogsExporterBuilder}
 pub use dynamodb::{DynamoDbExporter, DynamoDbExporterBuilder};
 #[cfg(feature = "eventbridge")]
 pub use eventbridge::{EventBridgeExporter, EventBridgeExporterBuilder};
+#[cfg(feature = "file")]
+pub use file::{FileExporter, FileExporterBuilder, FileMode};
 #[cfg(feature = "firehose")]
 pub use firehose::{FirehoseExporter, FirehoseExporterBuilder};
 #[cfg(feature = "http")]
