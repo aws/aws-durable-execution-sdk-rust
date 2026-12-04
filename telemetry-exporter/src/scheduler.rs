@@ -962,10 +962,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_default_exporter_is_measured_on_its_operations_format_json() {
-        struct Default100;
+        // The scheduler contains a panic in `export`. So an assertion
+        // there would not fail the test. The exporter records what it
+        // receives, and the test thread asserts on it.
+        struct Default100(Mutex<Vec<bool>>);
         impl TelemetryExporter for Default100 {
             fn export<'a>(&'a self, record: &'a TelemetryRecord) -> ExportFuture<'a> {
-                assert!(record.truncated);
+                lock(&self.0).push(record.truncated);
                 Box::pin(std::future::ready(Ok(())))
             }
             fn max_record_size_bytes(&self) -> Option<usize> {
@@ -975,7 +978,9 @@ mod tests {
         let expected = crate::render::render_json(&record(Vec::new()), OperationsFormat::Array)
             .map(|json| json.len());
         assert!(expected.is_ok_and(|size| size > 100));
-        export_one(Arc::new(Default100), record(Vec::new())).await;
+        let exporter = Arc::new(Default100(Mutex::default()));
+        export_one(exporter.clone(), record(Vec::new())).await;
+        assert_eq!(*lock(&exporter.0), [true]);
     }
 
     #[tokio::test]

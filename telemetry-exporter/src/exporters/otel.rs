@@ -9,7 +9,7 @@ use crate::exporter::{ExportFuture, TelemetryExporter};
 use crate::http::HttpSender;
 use crate::record::{ExecutionStatus, TelemetryRecord};
 use crate::render::{OperationsFormat, render_json};
-use crate::timestamp::parse_iso_ms;
+use crate::timestamp::parse_iso_ms_any_precision;
 
 /// The default request timeout, in milliseconds.
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
@@ -107,7 +107,7 @@ impl OtelExporter {
 
     /// The OTLP request body for `record`.
     fn payload(&self, record: &TelemetryRecord) -> Result<String, BoxError> {
-        let time_ms = parse_iso_ms(&record.emitted_at).ok_or_else(|| {
+        let time_ms = parse_iso_ms_any_precision(&record.emitted_at).ok_or_else(|| {
             format!(
                 "OtelExporter: emittedAt is not an ISO 8601 UTC time: {}",
                 record.emitted_at
