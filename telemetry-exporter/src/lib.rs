@@ -65,6 +65,7 @@ mod readme_doctests {}
 mod arn;
 mod config;
 mod contain;
+mod error;
 mod exporter;
 mod exporters;
 #[cfg(feature = "http-client")]
@@ -79,6 +80,7 @@ mod truncation;
 pub use config::{
     ContentConfig, ContentSetting, EmitMode, OperationDetail, OperationOverride, Transform,
 };
+pub use error::ExporterConfigError;
 pub use exporter::{ExportFuture, TelemetryExporter};
 #[cfg(feature = "aurora")]
 pub use exporters::{AuroraEngine, AuroraExporter, AuroraExporterBuilder};
