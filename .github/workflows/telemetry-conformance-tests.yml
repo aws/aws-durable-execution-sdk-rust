@@ -47,11 +47,13 @@ on:
         type: string
         default: ""
 
-# A new run for a branch cancels the earlier run for that branch. So a pull
-# request tests only its latest commit.
+# A branch has at most one running run and one pending run. A new run
+# replaces the pending run and waits for the running run. The running run is
+# not cancelled, because it can be deploying the stack that every branch
+# shares.
 concurrency:
   group: ${{ github.head_ref || github.ref_name || github.run_id }}-telemetry-conformance
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions: {}
 
