@@ -3,8 +3,9 @@
 # examples/. The root workspace's direct-dependency allowlist
 # (scripts/check-direct-deps.sh) covers every root member, and this crate's
 # exporter features depend on AWS service clients
-# (aws-sdk-cloudwatchlogs, aws-sdk-dynamodb, aws-sdk-firehose, aws-sdk-s3,
-# aws-sdk-sqs) and the aws-smithy HTTP crates, which are not on that list. A
+# (aws-sdk-cloudwatchlogs, aws-sdk-dynamodb, aws-sdk-eventbridge,
+# aws-sdk-firehose, aws-sdk-s3, aws-sdk-sqs) and the aws-smithy HTTP crates,
+# which are not on that list. A
 # separate workspace keeps the SDK's dependency graph unchanged.
 members = ["."]
 resolver = "2"
@@ -55,6 +56,8 @@ workspace = true
 cloudwatch-logs = ["dep:aws-config", "dep:aws-sdk-cloudwatchlogs", "dep:aws-smithy-types"]
 # Enables `DynamoDbExporter`.
 dynamodb = ["dep:aws-config", "dep:aws-sdk-dynamodb", "dep:aws-smithy-types"]
+# Enables `EventBridgeExporter`.
+eventbridge = ["dep:aws-config", "dep:aws-sdk-eventbridge", "dep:aws-smithy-types"]
 # Enables `FirehoseExporter`.
 firehose = ["dep:aws-config", "dep:aws-sdk-firehose", "dep:aws-smithy-types"]
 # Enables `HttpExporter`.
@@ -87,6 +90,11 @@ aws-sdk-cloudwatchlogs = { version = "1", optional = true, default-features = fa
     "rt-tokio",
 ] }
 aws-sdk-dynamodb = { version = "1", optional = true, default-features = false, features = [
+    "behavior-version-latest",
+    "default-https-client",
+    "rt-tokio",
+] }
+aws-sdk-eventbridge = { version = "1", optional = true, default-features = false, features = [
     "behavior-version-latest",
     "default-https-client",
     "rt-tokio",
@@ -137,6 +145,10 @@ aws-sdk-cloudwatchlogs = { version = "1", default-features = false, features = [
 ] }
 # The DynamoDB exporter tests mock the client the same way.
 aws-sdk-dynamodb = { version = "1", default-features = false, features = [
+    "test-util",
+] }
+# The EventBridge exporter tests mock the service client the same way.
+aws-sdk-eventbridge = { version = "1", default-features = false, features = [
     "test-util",
 ] }
 # The Firehose exporter tests mock the service client the same way.
