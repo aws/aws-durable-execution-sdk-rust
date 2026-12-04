@@ -5,6 +5,7 @@ use aws_sdk_s3::Client;
 use aws_sdk_s3::primitives::ByteStream;
 
 use super::call_error::call_error;
+use crate::error::ExporterConfigError;
 use crate::exporter::{ExportFuture, TelemetryExporter};
 use crate::record::TelemetryRecord;
 use crate::render::{OperationsFormat, render_json};
@@ -208,8 +209,9 @@ impl S3ExporterBuilder {
     /// let config = SdkConfig::builder().build();
     /// let exporter = S3Exporter::builder("my-telemetry-bucket")
     ///     .client(S3Client::new(&config))
-    ///     .build();
+    ///     .build()?;
     /// # drop(exporter);
+    /// # Ok::<(), aws_durable_execution_sdk::BoxError>(())
     /// ```
     pub fn client(mut self, client: crate::S3Client) -> Self {
         self.client = Some(client);
@@ -217,15 +219,20 @@ impl S3ExporterBuilder {
     }
 
     /// Builds the exporter.
-    pub fn build(self) -> S3Exporter {
-        S3Exporter {
+    ///
+    /// # Errors
+    ///
+    /// This version returns no error. The return type is a `Result` so
+    /// that a later version can check the configuration here.
+    pub fn build(self) -> Result<S3Exporter, ExporterConfigError> {
+        Ok(S3Exporter {
             bucket: self.bucket,
             prefix: self.prefix,
             partitioning: self.partitioning,
             region: self.region,
             max_record_size_bytes: self.max_record_size_bytes,
             client: tokio::sync::OnceCell::new_with(self.client),
-        }
+        })
     }
 }
 
@@ -244,6 +251,7 @@ impl TelemetryExporter for S3Exporter {
 }
 
 #[cfg(test)]
+#[expect(clippy::expect_used, reason = "a test fails by panicking")]
 mod tests {
     use super::*;
     use crate::render::tests::{op, record};
@@ -291,7 +299,7 @@ mod tests {
 
     #[test]
     fn the_key_has_the_prefix_the_date_partition_and_the_execution_name() {
-        let exporter = S3Exporter::builder("b").build();
+        let exporter = S3Exporter::builder("b").build().expect("built");
         assert_eq!(
             exporter.key(&record(Vec::new())),
             "durable-execution-telemetry/year=2026/month=01/day=01/exec.json"
@@ -300,7 +308,7 @@ mod tests {
 
     #[test]
     fn records_of_one_execution_on_different_start_days_have_different_keys() {
-        let exporter = S3Exporter::builder("b").build();
+        let exporter = S3Exporter::builder("b").build().expect("built");
         let first = record(Vec::new());
         let mut second = record(Vec::new());
         second.start_time = "2026-01-02T00:00:00.000Z".to_owned();
@@ -309,7 +317,10 @@ mod tests {
 
     #[test]
     fn the_key_uses_the_sanitized_arn_when_the_record_has_no_name() {
-        let exporter = S3Exporter::builder("b").prefix("p/").build();
+        let exporter = S3Exporter::builder("b")
+            .prefix("p/")
+            .build()
+            .expect("built");
         let mut r = record(Vec::new());
         r.execution_name = None;
         r.execution_arn =
@@ -324,7 +335,8 @@ mod tests {
     fn an_empty_name_is_kept_and_does_not_fall_back_to_the_arn() {
         let exporter = S3Exporter::builder("b")
             .partitioning(S3Partitioning::None)
-            .build();
+            .build()
+            .expect("built");
         let mut r = record(Vec::new());
         r.execution_name = Some(String::new());
         assert_eq!(exporter.key(&r), "durable-execution-telemetry/.json");
@@ -334,7 +346,8 @@ mod tests {
     fn function_name_partitioning_sanitizes_the_function_name() {
         let exporter = S3Exporter::builder("b")
             .partitioning(S3Partitioning::FunctionName)
-            .build();
+            .build()
+            .expect("built");
         let mut r = record(Vec::new());
         r.function_name = "my fn/1".to_owned();
         assert_eq!(
@@ -348,7 +361,8 @@ mod tests {
         let exporter = S3Exporter::builder("b")
             .prefix("")
             .partitioning(S3Partitioning::None)
-            .build();
+            .build()
+            .expect("built");
         assert_eq!(exporter.key(&record(Vec::new())), "exec.json");
     }
 
@@ -357,12 +371,16 @@ mod tests {
         let exporter = S3Exporter::builder("b")
             .region("us-west-2")
             .max_record_size_bytes(10)
-            .build();
+            .build()
+            .expect("built");
         assert_eq!(exporter.max_record_size_bytes(), Some(10));
         assert_eq!(exporter.operations_format(), OperationsFormat::Array);
         assert_eq!(exporter.region.as_deref(), Some("us-west-2"));
         assert_eq!(
-            S3Exporter::builder("b").build().max_record_size_bytes(),
+            S3Exporter::builder("b")
+                .build()
+                .expect("built")
+                .max_record_size_bytes(),
             Some(5_000_000)
         );
     }
@@ -378,7 +396,10 @@ mod tests {
             })
             .then_output(|| PutObjectOutput::builder().build());
         let client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&put]);
-        let exporter = S3Exporter::builder("bucket").client(client).build();
+        let exporter = S3Exporter::builder("bucket")
+            .client(client)
+            .build()
+            .expect("built");
 
         let r = record(vec![op("a", "SUCCEEDED")]);
         assert!(exporter.export(&r).await.is_ok());
@@ -399,7 +420,10 @@ mod tests {
             })
             .then_output(|| PutObjectOutput::builder().build());
         let client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&put]);
-        let exporter = S3Exporter::builder("bucket").client(client).build();
+        let exporter = S3Exporter::builder("bucket")
+            .client(client)
+            .build()
+            .expect("built");
 
         assert!(exporter.export(&r).await.is_ok());
         assert_eq!(put.num_calls(), 1);
@@ -416,7 +440,10 @@ mod tests {
             )
         });
         let client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&put]);
-        let exporter = S3Exporter::builder("bucket").client(client).build();
+        let exporter = S3Exporter::builder("bucket")
+            .client(client)
+            .build()
+            .expect("built");
 
         let error = exporter
             .export(&record(Vec::new()))
@@ -431,7 +458,10 @@ mod tests {
 
     #[tokio::test]
     async fn builds_a_client_from_the_default_chain() {
-        let exporter = S3Exporter::builder("bucket").region("eu-west-1").build();
+        let exporter = S3Exporter::builder("bucket")
+            .region("eu-west-1")
+            .build()
+            .expect("built");
         let client = exporter.client().await;
         assert_eq!(
             client.config().region().map(ToString::to_string).as_deref(),

@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 use super::DEFAULT_MAX_RECORD_SIZE_BYTES;
 use super::call_error::call_error;
+use crate::error::ExporterConfigError;
 use crate::exporter::{ExportFuture, TelemetryExporter};
 use crate::record::{ExecutionStatus, TelemetryRecord};
 use crate::render::{OperationsFormat, render_json};
@@ -219,8 +220,9 @@ impl SqsExporterBuilder {
     /// let config = SdkConfig::builder().build();
     /// let exporter = SqsExporter::builder("https://sqs.us-west-2.amazonaws.com/123456789012/telemetry")
     ///     .client(SqsClient::new(&config))
-    ///     .build();
+    ///     .build()?;
     /// # drop(exporter);
+    /// # Ok::<(), aws_durable_execution_sdk::BoxError>(())
     /// ```
     pub fn client(mut self, client: crate::SqsClient) -> Self {
         self.client = Some(client);
@@ -228,13 +230,18 @@ impl SqsExporterBuilder {
     }
 
     /// Builds the exporter.
-    pub fn build(self) -> SqsExporter {
+    ///
+    /// # Errors
+    ///
+    /// This version returns no error. The return type is a `Result` so
+    /// that a later version can check the configuration here.
+    pub fn build(self) -> Result<SqsExporter, ExporterConfigError> {
         #[expect(
             clippy::case_sensitive_file_extension_comparisons,
             reason = "the queue URL is not a file path, and the exporter matches the exact lowercase suffix `.fifo`"
         )]
         let is_fifo = self.queue_url.ends_with(".fifo");
-        SqsExporter {
+        Ok(SqsExporter {
             is_fifo,
             queue_url: self.queue_url,
             message_group_id: self.message_group_id,
@@ -242,7 +249,7 @@ impl SqsExporterBuilder {
             operations_format: self.operations_format,
             max_record_size_bytes: self.max_record_size_bytes,
             client: tokio::sync::OnceCell::new_with(self.client),
-        }
+        })
     }
 }
 
@@ -265,6 +272,7 @@ impl TelemetryExporter for SqsExporter {
 }
 
 #[cfg(test)]
+#[expect(clippy::expect_used, reason = "a test fails by panicking")]
 mod tests {
     use super::*;
     use crate::render::render_value;
@@ -348,19 +356,25 @@ mod tests {
             .region("us-west-2")
             .max_record_size_bytes(10)
             .operations_format(OperationsFormat::ByName)
-            .build();
+            .build()
+            .expect("built");
         assert_eq!(exporter.max_record_size_bytes(), Some(10));
         assert_eq!(exporter.operations_format(), OperationsFormat::ByName);
         assert_eq!(exporter.region.as_deref(), Some("us-west-2"));
-        let default = SqsExporter::builder(STANDARD).build();
+        let default = SqsExporter::builder(STANDARD).build().expect("built");
         assert_eq!(default.max_record_size_bytes(), Some(256_000));
         assert_eq!(default.operations_format(), OperationsFormat::Array);
     }
 
     #[test]
     fn only_a_fifo_url_makes_a_fifo_exporter() {
-        assert!(SqsExporter::builder(FIFO).build().is_fifo);
-        assert!(!SqsExporter::builder(STANDARD).build().is_fifo);
+        assert!(SqsExporter::builder(FIFO).build().expect("built").is_fifo);
+        assert!(
+            !SqsExporter::builder(STANDARD)
+                .build()
+                .expect("built")
+                .is_fifo
+        );
     }
 
     #[test]
@@ -369,6 +383,7 @@ mod tests {
             SqsExporter::builder(FIFO)
                 .message_group_id("")
                 .build()
+                .expect("built")
                 .message_group_id,
             None
         );
@@ -376,6 +391,7 @@ mod tests {
             SqsExporter::builder(FIFO)
                 .message_group_id("g")
                 .build()
+                .expect("built")
                 .message_group_id,
             Some("g".to_owned())
         );
@@ -399,7 +415,8 @@ mod tests {
         let exporter = SqsExporter::builder(STANDARD)
             .message_group_id("ignored")
             .client(client)
-            .build();
+            .build()
+            .expect("built");
 
         assert!(
             exporter
@@ -422,7 +439,8 @@ mod tests {
         let exporter = SqsExporter::builder(STANDARD)
             .operations_format(OperationsFormat::ByName)
             .client(client)
-            .build();
+            .build()
+            .expect("built");
 
         assert!(
             exporter
@@ -453,7 +471,8 @@ mod tests {
         let exporter = SqsExporter::builder(STANDARD)
             .operations_format(OperationsFormat::Both)
             .client(client)
-            .build();
+            .build()
+            .expect("built");
 
         assert!(exporter.export(&r).await.is_ok());
         assert_eq!(send.num_calls(), 1);
@@ -485,7 +504,8 @@ mod tests {
         let exporter = SqsExporter::builder(STANDARD)
             .max_record_size_bytes(limit)
             .client(client)
-            .build();
+            .build()
+            .expect("built");
 
         let scheduler = Arc::new(Scheduler::new(vec![Arc::new(exporter)]));
         let slot = Arc::new(Slot::default());
@@ -519,7 +539,10 @@ mod tests {
             })
             .then_output(|| SendMessageOutput::builder().build());
         let client = mock_client!(aws_sdk_sqs, RuleMode::MatchAny, [&send]);
-        let exporter = SqsExporter::builder(FIFO).client(client).build();
+        let exporter = SqsExporter::builder(FIFO)
+            .client(client)
+            .build()
+            .expect("built");
 
         assert!(exporter.export(&r).await.is_ok());
         assert_eq!(send.num_calls(), 1);
@@ -534,7 +557,8 @@ mod tests {
         let exporter = SqsExporter::builder(FIFO)
             .message_group_id("my-group")
             .client(client)
-            .build();
+            .build()
+            .expect("built");
 
         assert!(exporter.export(&record(Vec::new())).await.is_ok());
         assert_eq!(send.num_calls(), 1);
@@ -551,7 +575,8 @@ mod tests {
         let exporter = SqsExporter::builder(FIFO)
             .message_group_id("")
             .client(client)
-            .build();
+            .build()
+            .expect("built");
 
         assert!(exporter.export(&r).await.is_ok());
         assert_eq!(send.num_calls(), 1);
@@ -570,7 +595,10 @@ mod tests {
             })
             .then_output(|| SendMessageOutput::builder().build());
         let client = mock_client!(aws_sdk_sqs, RuleMode::MatchAny, [&send]);
-        let exporter = SqsExporter::builder(FIFO).client(client).build();
+        let exporter = SqsExporter::builder(FIFO)
+            .client(client)
+            .build()
+            .expect("built");
 
         assert!(exporter.export(&r).await.is_ok());
         assert_eq!(send.num_calls(), 1);
@@ -582,7 +610,10 @@ mod tests {
             SendMessageError::InvalidMessageContents(InvalidMessageContents::builder().build())
         });
         let client = mock_client!(aws_sdk_sqs, RuleMode::MatchAny, [&send]);
-        let exporter = SqsExporter::builder(STANDARD).client(client).build();
+        let exporter = SqsExporter::builder(STANDARD)
+            .client(client)
+            .build()
+            .expect("built");
 
         let error = error_text(exporter.export(&record(Vec::new())).await);
         assert!(error.starts_with("SendMessage failed: "), "{error}");
@@ -592,7 +623,10 @@ mod tests {
 
     #[tokio::test]
     async fn builds_a_client_from_the_default_chain() {
-        let exporter = SqsExporter::builder(STANDARD).region("eu-west-1").build();
+        let exporter = SqsExporter::builder(STANDARD)
+            .region("eu-west-1")
+            .build()
+            .expect("built");
         let client = exporter.client().await;
         assert_eq!(
             client.config().region().map(ToString::to_string).as_deref(),

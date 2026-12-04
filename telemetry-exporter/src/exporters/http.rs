@@ -4,19 +4,21 @@ use std::time::Duration;
 
 use aws_durable_execution_sdk::BoxError;
 
+use crate::error::ExporterConfigError;
 use crate::exporter::{ExportFuture, TelemetryExporter};
-use crate::http::HttpSender;
+use crate::http::{HttpSender, check_request};
 use crate::record::TelemetryRecord;
 use crate::render::{OperationsFormat, render_json};
 
-/// The default request timeout, in milliseconds.
-const DEFAULT_TIMEOUT_MS: u64 = 10_000;
+/// The default request timeout.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The most characters of a response body that an error message includes.
 const MAX_ERROR_BODY_CHARS: usize = 200;
 
 /// The HTTP method of the request that carries a record.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum HttpMethod {
     /// `POST`. This is the default.
     #[default]
@@ -49,20 +51,24 @@ impl HttpMethod {
 /// connecting to reading the response, is an export error. The exporter
 /// does not follow redirects and does not retry.
 ///
-/// The exporter checks the URL, the method and the headers when it sends,
-/// not when it is built. An invalid value is an export error.
+/// [`build`](HttpExporterBuilder::build) checks the URL and the headers. It
+/// sends no request. So a URL that parses and names a host that does not
+/// answer is an export error, not a build error.
 ///
 /// # Examples
 ///
 /// ```no_run
+/// use std::time::Duration;
+///
 /// use aws_durable_execution_sdk_telemetry_exporter::{HttpExporter, HttpMethod};
 ///
 /// let exporter = HttpExporter::builder("https://example.com/telemetry")
 ///     .method(HttpMethod::Put)
 ///     .header("Authorization", "Bearer token")
-///     .timeout_ms(5_000)
-///     .build();
+///     .timeout(Duration::from_secs(5))
+///     .build()?;
 /// # drop(exporter);
+/// # Ok::<(), aws_durable_execution_sdk::BoxError>(())
 /// ```
 #[derive(Debug)]
 pub struct HttpExporter {
@@ -81,7 +87,7 @@ pub struct HttpExporterBuilder {
     url: String,
     method: HttpMethod,
     headers: Vec<(String, String)>,
-    timeout_ms: u64,
+    timeout: Duration,
     operations_format: OperationsFormat,
     max_record_size_bytes: Option<usize>,
 }
@@ -93,10 +99,19 @@ impl HttpExporter {
             url: url.into(),
             method: HttpMethod::Post,
             headers: Vec::new(),
-            timeout_ms: DEFAULT_TIMEOUT_MS,
+            timeout: DEFAULT_TIMEOUT,
             operations_format: OperationsFormat::Array,
             max_record_size_bytes: None,
         }
+    }
+
+    /// The headers of each request: the default `Content-Type`, then the
+    /// headers of the builder.
+    fn request_headers(&self) -> Vec<(String, String)> {
+        let mut headers = Vec::with_capacity(self.headers.len() + 1);
+        headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
+        headers.extend(self.headers.iter().cloned());
+        headers
     }
 
     /// Sends `record` and checks the status.
@@ -104,9 +119,7 @@ impl HttpExporter {
         // The scheduler truncated the record to the size of the
         // `operations_format` rendering. So the same format is rendered here.
         let body = render_json(record, self.operations_format)?;
-        let mut headers = Vec::with_capacity(self.headers.len() + 1);
-        headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
-        headers.extend(self.headers.iter().cloned());
+        let headers = self.request_headers();
         let response = self
             .sender
             .send(self.method.as_str(), &self.url, &headers, body)
@@ -141,9 +154,9 @@ impl HttpExporterBuilder {
         self
     }
 
-    /// Sets the request timeout in milliseconds. The default is 10,000.
-    pub fn timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.timeout_ms = timeout_ms;
+    /// Sets the request timeout. The default is 10 seconds.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
         self
     }
 
@@ -163,16 +176,29 @@ impl HttpExporterBuilder {
     }
 
     /// Builds the exporter.
-    pub fn build(self) -> HttpExporter {
-        let timeout = Duration::from_millis(self.timeout_ms);
-        HttpExporter {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the URL does not parse, when it does not
+    /// start with `http://` or `https://`, or when a header name or value
+    /// is invalid.
+    pub fn build(self) -> Result<HttpExporter, ExporterConfigError> {
+        let timeout = self.timeout;
+        let exporter = HttpExporter {
             url: self.url,
             method: self.method,
             headers: self.headers,
             operations_format: self.operations_format,
             max_record_size_bytes: self.max_record_size_bytes,
             sender: HttpSender::new(timeout),
-        }
+        };
+        check_request(
+            exporter.method.as_str(),
+            &exporter.url,
+            &exporter.request_headers(),
+        )
+        .map_err(|error| ExporterConfigError::new("HttpExporter", error))?;
+        Ok(exporter)
     }
 }
 
@@ -210,7 +236,7 @@ mod tests {
 
     #[test]
     fn defaults_match_the_documented_values() {
-        let exporter = HttpExporter::builder("http://x/").build();
+        let exporter = HttpExporter::builder("http://x/").build().expect("built");
         assert_eq!(exporter.method, HttpMethod::Post);
         assert_eq!(exporter.sender.timeout(), Duration::from_secs(10));
         assert_eq!(exporter.max_record_size_bytes(), None);
@@ -223,10 +249,11 @@ mod tests {
         let exporter = HttpExporter::builder("http://x/")
             .method(HttpMethod::Put)
             .header("a", "1")
-            .timeout_ms(250)
+            .timeout(Duration::from_millis(250))
             .operations_format(OperationsFormat::ByName)
             .max_record_size_bytes(99)
-            .build();
+            .build()
+            .expect("built");
         assert_eq!(exporter.method, HttpMethod::Put);
         assert_eq!(exporter.headers, [("a".to_owned(), "1".to_owned())]);
         assert_eq!(exporter.sender.timeout(), Duration::from_millis(250));
@@ -237,7 +264,7 @@ mod tests {
     #[tokio::test]
     async fn posts_the_array_form_as_json_by_default() {
         let (url, server) = serve_once(ok("")).await;
-        let exporter = HttpExporter::builder(url).build();
+        let exporter = HttpExporter::builder(url).build().expect("built");
         exporter
             .export(&record(vec![op("fetch", "SUCCEEDED")]))
             .await
@@ -265,7 +292,8 @@ mod tests {
         let exporter = HttpExporter::builder(url)
             .method(HttpMethod::Put)
             .operations_format(OperationsFormat::ByName)
-            .build();
+            .build()
+            .expect("built");
         exporter
             .export(&record(vec![op("fetch", "SUCCEEDED")]))
             .await
@@ -286,7 +314,8 @@ mod tests {
         let exporter = HttpExporter::builder(url)
             .header("Authorization", "Bearer t")
             .header("content-type", "application/vnd.test+json")
-            .build();
+            .build()
+            .expect("built");
         exporter.export(&record(vec![])).await.expect("exported");
         let request = server.await.expect("server").to_lowercase();
         assert!(request.contains("authorization: bearer t\r\n"), "{request}");
@@ -303,7 +332,7 @@ mod tests {
     #[tokio::test]
     async fn accepts_any_2xx_status() {
         let (url, _server) = serve_once(reply(204, "No Content", "")).await;
-        let exporter = HttpExporter::builder(url).build();
+        let exporter = HttpExporter::builder(url).build().expect("built");
         exporter
             .export(&record(vec![]))
             .await
@@ -313,7 +342,7 @@ mod tests {
     #[tokio::test]
     async fn a_non_2xx_status_is_an_error_that_names_the_status() {
         let (url, _server) = serve_once(reply(500, "Internal Server Error", "oops")).await;
-        let exporter = HttpExporter::builder(url).build();
+        let exporter = HttpExporter::builder(url).build().expect("built");
         let error = exporter.export(&record(vec![])).await.unwrap_err();
         assert_eq!(
             error.to_string(),
@@ -325,7 +354,7 @@ mod tests {
     async fn an_error_includes_only_the_start_of_a_long_body() {
         let body = "x".repeat(300);
         let (url, _server) = serve_once(reply(400, "Bad Request", &body)).await;
-        let exporter = HttpExporter::builder(url).build();
+        let exporter = HttpExporter::builder(url).build().expect("built");
         let error = exporter.export(&record(vec![])).await.unwrap_err();
         assert_eq!(
             error.to_string(),
@@ -339,7 +368,7 @@ mod tests {
     #[tokio::test]
     async fn a_redirect_is_an_error_and_is_not_followed() {
         let (url, _server) = serve_once(reply(302, "Found", "")).await;
-        let exporter = HttpExporter::builder(url).build();
+        let exporter = HttpExporter::builder(url).build().expect("built");
         let error = exporter.export(&record(vec![])).await.unwrap_err();
         assert_eq!(
             error.to_string(),
@@ -350,7 +379,10 @@ mod tests {
     #[tokio::test]
     async fn a_slow_endpoint_is_a_timeout_error() {
         let (url, _server) = serve_once(Reply::Silent).await;
-        let exporter = HttpExporter::builder(url).timeout_ms(100).build();
+        let exporter = HttpExporter::builder(url)
+            .timeout(Duration::from_millis(100))
+            .build()
+            .expect("built");
         let error = exporter.export(&record(vec![])).await.unwrap_err();
         assert_eq!(
             error.to_string(),
@@ -358,13 +390,44 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn an_invalid_url_is_an_export_error() {
-        let exporter = HttpExporter::builder("not a url").build();
-        let error = exporter.export(&record(vec![])).await.unwrap_err();
+    #[test]
+    fn a_url_that_does_not_parse_is_a_build_error() {
+        let error = HttpExporter::builder("not a url").build().unwrap_err();
+        let text = error.to_string();
         assert!(
-            error.to_string().starts_with("HttpExporter: invalid URL"),
-            "{error}"
+            text.starts_with("invalid exporter configuration: HttpExporter: invalid URL: "),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_url_without_an_http_scheme_is_a_build_error() {
+        let error = HttpExporter::builder("htps://example.com/telemetry")
+            .build()
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid exporter configuration: HttpExporter: invalid URL: the URL must start with http:// or https://"
+        );
+    }
+
+    #[test]
+    fn an_invalid_header_is_a_build_error_that_omits_the_value() {
+        let name = HttpExporter::builder("http://x/")
+            .header("bad name", "v")
+            .build()
+            .unwrap_err();
+        assert_eq!(
+            name.to_string(),
+            "invalid exporter configuration: HttpExporter: invalid header \"bad name\""
+        );
+        let value = HttpExporter::builder("http://x/")
+            .header("Authorization", "secret\nvalue")
+            .build()
+            .unwrap_err();
+        assert_eq!(
+            value.to_string(),
+            "invalid exporter configuration: HttpExporter: invalid header \"Authorization\""
         );
     }
 }

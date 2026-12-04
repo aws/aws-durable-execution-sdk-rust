@@ -65,9 +65,10 @@ mod readme_doctests {}
 mod arn;
 mod config;
 mod contain;
+mod error;
 mod exporter;
 mod exporters;
-#[cfg(feature = "http-client")]
+#[cfg(feature = "__http-client")]
 mod http;
 mod plugin;
 mod record;
@@ -79,12 +80,13 @@ mod truncation;
 pub use config::{
     ContentConfig, ContentSetting, EmitMode, OperationDetail, OperationOverride, Transform,
 };
+pub use error::ExporterConfigError;
 pub use exporter::{ExportFuture, TelemetryExporter};
+pub use exporters::LambdaLogExporter;
 #[cfg(feature = "aurora")]
 pub use exporters::{AuroraEngine, AuroraExporter, AuroraExporterBuilder};
 #[cfg(feature = "cloudwatch-logs")]
 pub use exporters::{CloudWatchLogsExporter, CloudWatchLogsExporterBuilder};
-pub use exporters::{DEFAULT_MAX_RECORD_SIZE_BYTES, LambdaLogExporter};
 #[cfg(feature = "dynamodb")]
 pub use exporters::{DynamoDbExporter, DynamoDbExporterBuilder};
 #[cfg(feature = "eventbridge")]

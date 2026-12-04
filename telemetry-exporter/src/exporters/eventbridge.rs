@@ -7,6 +7,7 @@ use aws_sdk_eventbridge::types::PutEventsRequestEntry;
 
 use super::DEFAULT_MAX_RECORD_SIZE_BYTES;
 use super::call_error::call_error;
+use crate::error::ExporterConfigError;
 use crate::exporter::{ExportFuture, TelemetryExporter};
 use crate::record::{ExecutionStatus, TelemetryRecord};
 use crate::render::{OperationsFormat, render_json};
@@ -194,8 +195,9 @@ impl EventBridgeExporterBuilder {
     /// let config = SdkConfig::builder().build();
     /// let exporter = EventBridgeExporter::builder()
     ///     .client(EventBridgeClient::new(&config))
-    ///     .build();
+    ///     .build()?;
     /// # drop(exporter);
+    /// # Ok::<(), aws_durable_execution_sdk::BoxError>(())
     /// ```
     pub fn client(mut self, client: crate::EventBridgeClient) -> Self {
         self.client = Some(client);
@@ -203,15 +205,20 @@ impl EventBridgeExporterBuilder {
     }
 
     /// Builds the exporter.
-    pub fn build(self) -> EventBridgeExporter {
-        EventBridgeExporter {
+    ///
+    /// # Errors
+    ///
+    /// This version returns no error. The return type is a `Result` so
+    /// that a later version can check the configuration here.
+    pub fn build(self) -> Result<EventBridgeExporter, ExporterConfigError> {
+        Ok(EventBridgeExporter {
             event_bus_name: self.event_bus_name,
             source: self.source,
             region: self.region,
             operations_format: self.operations_format,
             max_record_size_bytes: self.max_record_size_bytes,
             client: tokio::sync::OnceCell::new_with(self.client),
-        }
+        })
     }
 }
 
@@ -231,6 +238,7 @@ impl TelemetryExporter for EventBridgeExporter {
 
 #[cfg(test)]
 #[expect(
+    clippy::expect_used,
     clippy::indexing_slicing,
     clippy::unwrap_used,
     reason = "test assertions on known JSON keys and serializable values"
@@ -264,11 +272,12 @@ mod tests {
             .region("us-west-2")
             .max_record_size_bytes(10)
             .operations_format(OperationsFormat::Both)
-            .build();
+            .build()
+            .expect("built");
         assert_eq!(exporter.max_record_size_bytes(), Some(10));
         assert_eq!(exporter.operations_format(), OperationsFormat::Both);
         assert_eq!(exporter.region.as_deref(), Some("us-west-2"));
-        let default = EventBridgeExporter::builder().build();
+        let default = EventBridgeExporter::builder().build().expect("built");
         assert_eq!(default.max_record_size_bytes(), Some(256_000));
         assert_eq!(default.operations_format(), OperationsFormat::Array);
     }
@@ -299,7 +308,10 @@ mod tests {
             })
             .then_output(success);
         let client = mock_client!(aws_sdk_eventbridge, RuleMode::MatchAny, [&put]);
-        let exporter = EventBridgeExporter::builder().client(client).build();
+        let exporter = EventBridgeExporter::builder()
+            .client(client)
+            .build()
+            .expect("built");
 
         let r = record(vec![op("a", "SUCCEEDED")]);
         assert!(exporter.export(&r).await.is_ok());
@@ -327,7 +339,8 @@ mod tests {
             .source("my.app")
             .operations_format(OperationsFormat::ByName)
             .client(client)
-            .build();
+            .build()
+            .expect("built");
 
         let mut r = record(vec![op("a", "SUCCEEDED")]);
         r.status = ExecutionStatus::Failed;
@@ -349,7 +362,10 @@ mod tests {
                 .build()
         });
         let client = mock_client!(aws_sdk_eventbridge, RuleMode::MatchAny, [&put]);
-        let exporter = EventBridgeExporter::builder().client(client).build();
+        let exporter = EventBridgeExporter::builder()
+            .client(client)
+            .build()
+            .expect("built");
 
         let error = error_text(exporter.export(&record(Vec::new())).await);
         assert_eq!(
@@ -363,7 +379,10 @@ mod tests {
         let put = mock!(Client::put_events)
             .then_output(|| PutEventsOutput::builder().failed_entry_count(1).build());
         let client = mock_client!(aws_sdk_eventbridge, RuleMode::MatchAny, [&put]);
-        let exporter = EventBridgeExporter::builder().client(client).build();
+        let exporter = EventBridgeExporter::builder()
+            .client(client)
+            .build()
+            .expect("built");
 
         let error = error_text(exporter.export(&record(Vec::new())).await);
         assert_eq!(error, "PutEvents rejected the entry: unknown: no message");
@@ -374,7 +393,10 @@ mod tests {
         let put = mock!(Client::put_events)
             .then_error(|| PutEventsError::InternalException(InternalException::builder().build()));
         let client = mock_client!(aws_sdk_eventbridge, RuleMode::MatchAny, [&put]);
-        let exporter = EventBridgeExporter::builder().client(client).build();
+        let exporter = EventBridgeExporter::builder()
+            .client(client)
+            .build()
+            .expect("built");
 
         let error = error_text(exporter.export(&record(Vec::new())).await);
         assert!(error.starts_with("PutEvents failed: "), "{error}");
@@ -386,7 +408,10 @@ mod tests {
     async fn an_invalid_emitted_time_fails_the_export_without_a_call() {
         let put = mock!(Client::put_events).then_output(success);
         let client = mock_client!(aws_sdk_eventbridge, RuleMode::MatchAny, [&put]);
-        let exporter = EventBridgeExporter::builder().client(client).build();
+        let exporter = EventBridgeExporter::builder()
+            .client(client)
+            .build()
+            .expect("built");
 
         let mut r = record(Vec::new());
         r.emitted_at = "yesterday".to_owned();
@@ -400,7 +425,10 @@ mod tests {
 
     #[tokio::test]
     async fn builds_a_client_from_the_default_chain() {
-        let exporter = EventBridgeExporter::builder().region("eu-west-1").build();
+        let exporter = EventBridgeExporter::builder()
+            .region("eu-west-1")
+            .build()
+            .expect("built");
         let client = exporter.client().await;
         assert_eq!(
             client.config().region().map(ToString::to_string).as_deref(),
