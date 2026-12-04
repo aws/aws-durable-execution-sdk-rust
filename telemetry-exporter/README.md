@@ -54,6 +54,7 @@ standard output. Lambda sends standard output to the function's log group.
 | `FirehoseExporter` | `firehose` | A Firehose delivery stream you choose, one newline-terminated JSON record per call | `firehose:PutRecord` |
 | `HttpExporter` | `http` | An HTTP or HTTPS endpoint, one `POST` or `PUT` per record | None |
 | `OpenSearchExporter` | `opensearch` | An Amazon OpenSearch Service index, one document per execution | `es:ESHttpPut` on the index (with the default `SigV4` authentication) |
+| `OtelExporter` | `otel` | An OTLP/HTTP logs endpoint, one `POST` per record | None |
 | `RedshiftExporter` | `redshift` | A Redshift table you choose, one row per execution | `redshift-data:ExecuteStatement`, plus `redshift-serverless:GetCredentials` (Serverless) or `redshift:GetClusterCredentialsWithIAM` (provisioned cluster) |
 | `S3Exporter` | `s3` | A bucket you choose, one object per execution | `s3:PutObject` |
 | `SqsExporter` | `sqs` | An SQS queue you choose, one message per record | `sqs:SendMessage` |
@@ -72,7 +73,7 @@ only the dependencies of the exporters it enables. To use an exporter,
 enable its feature:
 
 ```toml
-aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["aurora", "cloudwatch-logs", "dynamodb", "eventbridge", "file", "firehose", "http", "opensearch", "redshift", "s3", "sqs"] }
+aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["aurora", "cloudwatch-logs", "dynamodb", "eventbridge", "file", "firehose", "http", "opensearch", "otel", "redshift", "s3", "sqs"] }
 ```
 
 `DynamoDbExporter` writes each record as one item. The item has the
@@ -143,6 +144,23 @@ The exporter does not create the index. Any status outside 200 to 299 is an
 export error that names the status and includes the first 500 characters of
 the response body.
 
+`OtelExporter` sends each record as one OTLP log record in an
+`ExportLogsServiceRequest` JSON body. The log body is the record's JSON as
+a string. The exporter supports JSON only: `build` returns an error for
+`OtlpProtocol::HttpProtobuf`. It has these builder methods:
+
+| Builder method | Default | Effect |
+| --- | --- | --- |
+| `header` | `Content-Type: application/json` | Adds a header, for example an API key. A header with the same name, ignoring case, replaces an earlier one, including the default `Content-Type`. |
+| `protocol` | `OtlpProtocol::HttpJson` | `HttpProtobuf` makes `build` return an error. |
+| `timeout_ms` | `10000` | Fails a request that does not finish in this time. |
+| `operations_format` | `OperationsFormat::Array` | `Array`, `ByName` or `Both` in the log body. |
+| `max_record_size_bytes` | `1000000` | Truncates a record whose whole request body is larger. `0` disables truncation. |
+
+The size limit of `OtelExporter` measures the whole request body, which
+embeds the record as an escaped string. An exporter measures a different
+text than the record's JSON by overriding `TelemetryExporter::measured_text`.
+
 `RedshiftExporter` runs one `MERGE` statement per record with the Redshift
 Data API. The statement matches rows on `execution_arn`, so the table holds
 one row per execution. The exporter does not create the table. Create it
@@ -159,18 +177,20 @@ the `operationsByName` form of the record. `S3Exporter`,
 `OpenSearchExporter` and `RedshiftExporter` write the `operations` array.
 `AuroraExporter` stores the `operations` array in the `record_json`
 column. `SqsExporter`, `FirehoseExporter`, `EventBridgeExporter`,
-`FileExporter` and `HttpExporter` write the `operations` array by default,
-and each builder's `operations_format` method changes that.
-`DynamoDbExporter` truncates a record larger than 400,000 bytes by
+`FileExporter`, `HttpExporter` and `OtelExporter` write the `operations`
+array by default, and each builder's `operations_format` method changes
+that. `DynamoDbExporter` truncates a record larger than 400,000 bytes by
 default. `AuroraExporter`, `FirehoseExporter` and `RedshiftExporter` each
 truncate a record larger than 1,000,000 bytes by default. `S3Exporter`
 truncates a record larger than 5,000,000 bytes by default.
 `OpenSearchExporter` truncates a record larger than 10,000,000 bytes by
 default. `FileExporter` and `HttpExporter` do not truncate unless you set
-`max_record_size_bytes`. Each other exporter truncates a record larger
-than 256,000 bytes by default. Truncation drops operation results first,
-then whole operations, then the input, then the output. A truncated
-record carries `truncated: true` and the counts of what it dropped.
+`max_record_size_bytes`. `OtelExporter` truncates a record whose request
+body is larger than 1,000,000 bytes by default. Each other exporter
+truncates a record larger than 256,000 bytes by default. Truncation drops
+operation results first, then whole operations, then the input, then the
+output. A truncated record carries `truncated: true` and the counts of
+what it dropped.
 
 Each size check serializes the whole record. So truncation does not check
 the size after every drop. Each phase binary searches the number of
