@@ -8,7 +8,7 @@ use aws_sdk_eventbridge::types::PutEventsRequestEntry;
 use super::DEFAULT_MAX_RECORD_SIZE_BYTES;
 use super::call_error::call_error;
 use crate::exporter::{ExportFuture, TelemetryExporter};
-use crate::record::TelemetryRecord;
+use crate::record::{ExecutionStatus, TelemetryRecord};
 use crate::render::{OperationsFormat, render_json};
 
 /// The default event bus: the account's default bus.
@@ -16,6 +16,19 @@ const DEFAULT_EVENT_BUS_NAME: &str = "default";
 
 /// The default event source.
 const DEFAULT_SOURCE: &str = "software.amazon.lambda.durable.telemetry";
+
+/// The `DetailType` text: the status as the record's `status` field
+/// spells it.
+fn detail_type(status: ExecutionStatus) -> String {
+    #[expect(
+        clippy::expect_used,
+        reason = "no ExecutionStatus variant holds data, so serde writes each as its name, a JSON string"
+    )]
+    serde_json::to_value(status)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .expect("the status serializes to a JSON string")
+}
 
 /// Publishes each record as one event to an `EventBridge` event bus.
 ///
@@ -92,7 +105,7 @@ impl EventBridgeExporter {
         Ok(PutEventsRequestEntry::builder()
             .event_bus_name(&self.event_bus_name)
             .source(&self.source)
-            .detail_type(record.status.as_str())
+            .detail_type(detail_type(record.status))
             .detail(detail)
             .time(time)
             .build())
@@ -222,7 +235,6 @@ impl TelemetryExporter for EventBridgeExporter {
 )]
 mod tests {
     use super::*;
-    use crate::record::ExecutionStatus;
     use crate::render::tests::{op, record};
     use aws_sdk_eventbridge::operation::put_events::{PutEventsError, PutEventsOutput};
     use aws_sdk_eventbridge::types::PutEventsResultEntry;
@@ -260,17 +272,10 @@ mod tests {
     }
 
     #[test]
-    fn status_text_matches_the_serialized_status() {
-        for status in [
-            ExecutionStatus::Running,
-            ExecutionStatus::Succeeded,
-            ExecutionStatus::Failed,
-        ] {
-            assert_eq!(
-                serde_json::to_value(status).unwrap(),
-                Value::String(status.as_str().to_owned())
-            );
-        }
+    fn detail_type_is_the_status_text_of_each_status() {
+        assert_eq!(detail_type(ExecutionStatus::Running), "RUNNING");
+        assert_eq!(detail_type(ExecutionStatus::Succeeded), "SUCCEEDED");
+        assert_eq!(detail_type(ExecutionStatus::Failed), "FAILED");
     }
 
     #[tokio::test]
