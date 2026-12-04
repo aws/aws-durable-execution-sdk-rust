@@ -4,9 +4,9 @@
 # (scripts/check-direct-deps.sh) covers every root member, and this crate's
 # exporter features depend on AWS service clients
 # (aws-sdk-cloudwatchlogs, aws-sdk-dynamodb, aws-sdk-eventbridge,
-# aws-sdk-firehose, aws-sdk-redshiftdata, aws-sdk-s3, aws-sdk-sqs) and the
-# aws-smithy HTTP crates, which are not on that list. A separate workspace
-# keeps the SDK's dependency graph unchanged.
+# aws-sdk-firehose, aws-sdk-rdsdata, aws-sdk-redshiftdata, aws-sdk-s3,
+# aws-sdk-sqs) and the aws-smithy HTTP crates, which are not on that list. A
+# separate workspace keeps the SDK's dependency graph unchanged.
 members = ["."]
 resolver = "2"
 
@@ -52,6 +52,8 @@ workspace = true
 # behind its own feature, and no feature is on by default. So a build
 # compiles only the dependencies of the exporters that it enables.
 [features]
+# Enables `AuroraExporter`.
+aurora = ["dep:aws-config", "dep:aws-sdk-rdsdata", "dep:aws-smithy-types"]
 # Enables `CloudWatchLogsExporter`.
 cloudwatch-logs = ["dep:aws-config", "dep:aws-sdk-cloudwatchlogs", "dep:aws-smithy-types"]
 # Enables `DynamoDbExporter`.
@@ -105,6 +107,11 @@ aws-sdk-eventbridge = { version = "1", optional = true, default-features = false
     "rt-tokio",
 ] }
 aws-sdk-firehose = { version = "1", optional = true, default-features = false, features = [
+    "behavior-version-latest",
+    "default-https-client",
+    "rt-tokio",
+] }
+aws-sdk-rdsdata = { version = "1", optional = true, default-features = false, features = [
     "behavior-version-latest",
     "default-https-client",
     "rt-tokio",
@@ -163,6 +170,10 @@ aws-sdk-eventbridge = { version = "1", default-features = false, features = [
 ] }
 # The Firehose exporter tests mock the service client the same way.
 aws-sdk-firehose = { version = "1", default-features = false, features = [
+    "test-util",
+] }
+# The Aurora exporter tests mock the Data API client the same way.
+aws-sdk-rdsdata = { version = "1", default-features = false, features = [
     "test-util",
 ] }
 # The Redshift exporter tests mock the Data API client the same way.
