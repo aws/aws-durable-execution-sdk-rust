@@ -48,6 +48,7 @@
 //! | `eventbridge` | `EventBridgeExporter`, which publishes each record as an event |
 //! | `firehose` | `FirehoseExporter`, which sends each record to a Firehose delivery stream |
 //! | `http` | `HttpExporter`, which sends each record to an HTTP endpoint |
+//! | `redshift` | `RedshiftExporter`, which upserts one row per execution into a Redshift table |
 //! | `s3` | `S3Exporter`, which writes one object per execution to a bucket |
 //! | `sqs` | `SqsExporter`, which sends each record to an SQS queue |
 
@@ -86,6 +87,8 @@ pub use exporters::{EventBridgeExporter, EventBridgeExporterBuilder};
 pub use exporters::{FirehoseExporter, FirehoseExporterBuilder};
 #[cfg(feature = "http")]
 pub use exporters::{HttpExporter, HttpExporterBuilder, HttpMethod};
+#[cfg(feature = "redshift")]
+pub use exporters::{RedshiftExporter, RedshiftExporterBuilder};
 #[cfg(feature = "s3")]
 pub use exporters::{S3Exporter, S3ExporterBuilder, S3Partitioning};
 #[cfg(feature = "sqs")]
@@ -124,6 +127,14 @@ pub use aws_sdk_eventbridge::Client as EventBridgeClient;
 // on `aws-sdk-firehose`, for the same reason as `CloudWatchLogsClient`.
 #[cfg(feature = "firehose")]
 pub use aws_sdk_firehose::Client as FirehoseClient;
+
+// `RedshiftExporterBuilder::client` takes this type, which another crate
+// defines. Without the re-export, a caller would need a direct dependency on
+// `aws-sdk-redshiftdata` to name it. The caller's version of that crate could
+// then differ from this crate's version. The two `Client` types would not
+// match.
+#[cfg(feature = "redshift")]
+pub use aws_sdk_redshiftdata::Client as RedshiftDataClient;
 
 // `S3ExporterBuilder::client` takes this type, which another crate defines.
 // Without the re-export, a caller would need a direct dependency on

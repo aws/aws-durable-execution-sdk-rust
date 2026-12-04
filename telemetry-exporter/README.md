@@ -51,6 +51,7 @@ standard output. Lambda sends standard output to the function's log group.
 | `EventBridgeExporter` | `eventbridge` | An event bus you choose, one event per record | `events:PutEvents` |
 | `FirehoseExporter` | `firehose` | A Firehose delivery stream you choose, one newline-terminated JSON record per call | `firehose:PutRecord` |
 | `HttpExporter` | `http` | An HTTP or HTTPS endpoint, one `POST` or `PUT` per record | None |
+| `RedshiftExporter` | `redshift` | A Redshift table you choose, one row per execution | `redshift-data:ExecuteStatement`, plus `redshift-serverless:GetCredentials` (Serverless) or `redshift:GetClusterCredentialsWithIAM` (provisioned cluster) |
 | `S3Exporter` | `s3` | A bucket you choose, one object per execution | `s3:PutObject` |
 | `SqsExporter` | `sqs` | An SQS queue you choose, one message per record | `sqs:SendMessage` |
 
@@ -67,7 +68,7 @@ is behind its own feature, so a build compiles only the clients of the
 exporters it enables. To use an exporter, enable its feature:
 
 ```toml
-aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["cloudwatch-logs", "dynamodb", "eventbridge", "firehose", "http", "s3", "sqs"] }
+aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["cloudwatch-logs", "dynamodb", "eventbridge", "firehose", "http", "redshift", "s3", "sqs"] }
 ```
 
 `DynamoDbExporter` writes each record as one item. The item has the
@@ -94,13 +95,25 @@ The endpoint must answer with a status from 200 to 299. Any other status is
 an export error that names the status. The exporter follows no redirects and
 does not retry.
 
+`RedshiftExporter` runs one `MERGE` statement per record with the Redshift
+Data API. The statement matches rows on `execution_arn`, so the table holds
+one row per execution. The exporter does not create the table. Create it
+before the function runs, with the columns `execution_arn`,
+`execution_name`, `function_name`, `status`, `start_time`, `end_time`,
+`duration_ms`, `record_json` (type `SUPER`) and `emitted_at`. The builder
+needs `workgroup_name` (Redshift Serverless) or `cluster_identifier`
+(provisioned cluster), and `build()` returns an error without one. The
+exporter does not wait for the statement to finish. So an export succeeds
+when Redshift accepts the statement.
+
 `LambdaLogExporter`, `CloudWatchLogsExporter` and `DynamoDbExporter` write
-the `operationsByName` form of the record. `S3Exporter` writes the
-`operations` array. `SqsExporter`, `FirehoseExporter`, `EventBridgeExporter`
-and `HttpExporter` write the `operations` array by default, and each
-builder's `operations_format` method changes that. `DynamoDbExporter`
-truncates a record larger than 400,000 bytes by default. `FirehoseExporter`
-truncates a record larger than 1,000,000 bytes by default. `S3Exporter`
+the `operationsByName` form of the record. `S3Exporter` and
+`RedshiftExporter` write the `operations` array. `SqsExporter`,
+`FirehoseExporter`, `EventBridgeExporter` and `HttpExporter` write the
+`operations` array by default, and each builder's `operations_format`
+method changes that. `DynamoDbExporter` truncates a record larger than
+400,000 bytes by default. `FirehoseExporter` and `RedshiftExporter` each
+truncate a record larger than 1,000,000 bytes by default. `S3Exporter`
 truncates a record larger than 5,000,000 bytes by default. `HttpExporter`
 does not truncate unless you set `max_record_size_bytes`. Each other
 exporter truncates a record larger than 256,000 bytes by default.
@@ -175,8 +188,9 @@ let telemetry = DurableExecutionTelemetry::builder()
 The crate is its own cargo workspace. The SDK's dependency allowlist does
 not include the AWS service clients the exporters use
 (`aws-sdk-cloudwatchlogs`, `aws-sdk-dynamodb`, `aws-sdk-eventbridge`,
-`aws-sdk-firehose`, `aws-sdk-s3`, `aws-sdk-sqs`) or the `aws-smithy` HTTP
-crates, so the crate is not a member of the root workspace.
+`aws-sdk-firehose`, `aws-sdk-redshiftdata`, `aws-sdk-s3`, `aws-sdk-sqs`) or
+the `aws-smithy` HTTP crates, so the crate is not a member of the root
+workspace.
 `make workspaces WORKSPACES=telemetry-exporter` checks the formatting,
 builds, lints, runs the tests and builds the docs. It lints, tests and
 builds the docs twice: with no feature and with every feature. It also

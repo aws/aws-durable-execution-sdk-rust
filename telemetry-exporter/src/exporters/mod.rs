@@ -5,6 +5,7 @@
     feature = "dynamodb",
     feature = "eventbridge",
     feature = "firehose",
+    feature = "redshift",
     feature = "s3",
     feature = "sqs"
 ))]
@@ -20,6 +21,8 @@ mod firehose;
 #[cfg(feature = "http")]
 mod http;
 mod lambda_log;
+#[cfg(feature = "redshift")]
+mod redshift;
 #[cfg(feature = "s3")]
 mod s3;
 #[cfg(feature = "sqs")]
@@ -36,6 +39,8 @@ pub use firehose::{FirehoseExporter, FirehoseExporterBuilder};
 #[cfg(feature = "http")]
 pub use http::{HttpExporter, HttpExporterBuilder, HttpMethod};
 pub use lambda_log::LambdaLogExporter;
+#[cfg(feature = "redshift")]
+pub use redshift::{RedshiftExporter, RedshiftExporterBuilder};
 #[cfg(feature = "s3")]
 pub use s3::{S3Exporter, S3ExporterBuilder, S3Partitioning};
 #[cfg(feature = "sqs")]
