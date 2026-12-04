@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::error::ExporterConfigError;
 use crate::exporter::{ExportFuture, TelemetryExporter};
-use crate::http::HttpSender;
+use crate::http::{HttpSender, check_request};
 use crate::record::{ExecutionStatus, TelemetryRecord};
 use crate::render::{OperationsFormat, render_json};
 use crate::timestamp::parse_iso_ms_any_precision;
@@ -56,8 +56,9 @@ pub enum OtlpProtocol {
 /// request that does not finish within the timeout is an export error. The
 /// exporter does not follow redirects and does not retry.
 ///
-/// The exporter checks the URL and the headers when it sends, not when it
-/// is built. An invalid value is an export error.
+/// [`build`](OtelExporterBuilder::build) checks the URL and the headers.
+/// It sends no request. So a URL that parses and names a host that does
+/// not answer is an export error, not a build error.
 ///
 /// # Examples
 ///
@@ -175,12 +176,19 @@ impl OtelExporter {
         Ok(serde_json::to_string(&payload)?)
     }
 
-    /// Sends `record` and checks the status.
-    async fn post(&self, record: &TelemetryRecord) -> Result<(), BoxError> {
-        let body = self.payload(record)?;
+    /// The headers of each request: the default `Content-Type`, then the
+    /// headers of the builder.
+    fn request_headers(&self) -> Vec<(String, String)> {
         let mut headers = Vec::with_capacity(self.headers.len() + 1);
         headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
         headers.extend(self.headers.iter().cloned());
+        headers
+    }
+
+    /// Sends `record` and checks the status.
+    async fn post(&self, record: &TelemetryRecord) -> Result<(), BoxError> {
+        let body = self.payload(record)?;
+        let headers = self.request_headers();
         let response = self
             .sender
             .send("POST", &self.endpoint, &headers, body)
@@ -245,7 +253,9 @@ impl OtelExporterBuilder {
     ///
     /// # Errors
     ///
-    /// Returns an error when the protocol is [`OtlpProtocol::HttpProtobuf`].
+    /// Returns an error when the protocol is [`OtlpProtocol::HttpProtobuf`],
+    /// when the endpoint does not parse, when it does not start with
+    /// `http://` or `https://`, or when a header name or value is invalid.
     pub fn build(self) -> Result<OtelExporter, ExporterConfigError> {
         if self.protocol != OtlpProtocol::HttpJson {
             return Err(ExporterConfigError::new(
@@ -253,13 +263,16 @@ impl OtelExporterBuilder {
             ));
         }
         let timeout = Duration::from_millis(self.timeout_ms);
-        Ok(OtelExporter {
+        let exporter = OtelExporter {
             endpoint: self.endpoint,
             headers: self.headers,
             operations_format: self.operations_format,
             max_record_size_bytes: self.max_record_size_bytes,
             sender: HttpSender::new(timeout),
-        })
+        };
+        check_request("POST", &exporter.endpoint, &exporter.request_headers())
+            .map_err(|error| ExporterConfigError::new(format!("OtelExporter: {error}")))?;
+        Ok(exporter)
     }
 }
 
@@ -646,13 +659,34 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn an_invalid_url_is_an_export_error() {
-        let exporter = OtelExporter::builder("not a url").build().expect("built");
-        let error = exporter.export(&record(vec![])).await.unwrap_err();
+    #[test]
+    fn an_endpoint_that_does_not_parse_is_a_build_error() {
+        let error = OtelExporter::builder("not a url").build().unwrap_err();
+        let text = error.to_string();
         assert!(
-            error.to_string().starts_with("OtelExporter: invalid URL"),
-            "{error}"
+            text.starts_with("invalid exporter configuration: OtelExporter: invalid URL: "),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_endpoint_without_an_http_scheme_is_a_build_error() {
+        let error = OtelExporter::builder("/v1/logs").build().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid exporter configuration: OtelExporter: invalid URL: the URL must start with http:// or https://"
+        );
+    }
+
+    #[test]
+    fn an_invalid_header_is_a_build_error_that_omits_the_value() {
+        let error = OtelExporter::builder("http://x/")
+            .header("X-Api-Key", "secret\nvalue")
+            .build()
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid exporter configuration: OtelExporter: invalid header \"X-Api-Key\""
         );
     }
 }

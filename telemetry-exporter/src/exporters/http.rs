@@ -6,7 +6,7 @@ use aws_durable_execution_sdk::BoxError;
 
 use crate::error::ExporterConfigError;
 use crate::exporter::{ExportFuture, TelemetryExporter};
-use crate::http::HttpSender;
+use crate::http::{HttpSender, check_request};
 use crate::record::TelemetryRecord;
 use crate::render::{OperationsFormat, render_json};
 
@@ -50,8 +50,9 @@ impl HttpMethod {
 /// connecting to reading the response, is an export error. The exporter
 /// does not follow redirects and does not retry.
 ///
-/// The exporter checks the URL, the method and the headers when it sends,
-/// not when it is built. An invalid value is an export error.
+/// [`build`](HttpExporterBuilder::build) checks the URL and the headers. It
+/// sends no request. So a URL that parses and names a host that does not
+/// answer is an export error, not a build error.
 ///
 /// # Examples
 ///
@@ -101,14 +102,21 @@ impl HttpExporter {
         }
     }
 
+    /// The headers of each request: the default `Content-Type`, then the
+    /// headers of the builder.
+    fn request_headers(&self) -> Vec<(String, String)> {
+        let mut headers = Vec::with_capacity(self.headers.len() + 1);
+        headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
+        headers.extend(self.headers.iter().cloned());
+        headers
+    }
+
     /// Sends `record` and checks the status.
     async fn post(&self, record: &TelemetryRecord) -> Result<(), BoxError> {
         // The scheduler truncated the record to the size of the
         // `operations_format` rendering. So the same format is rendered here.
         let body = render_json(record, self.operations_format)?;
-        let mut headers = Vec::with_capacity(self.headers.len() + 1);
-        headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
-        headers.extend(self.headers.iter().cloned());
+        let headers = self.request_headers();
         let response = self
             .sender
             .send(self.method.as_str(), &self.url, &headers, body)
@@ -168,18 +176,26 @@ impl HttpExporterBuilder {
     ///
     /// # Errors
     ///
-    /// This version returns no error. The return type is a `Result` so
-    /// that a later version can check the configuration here.
+    /// Returns an error when the URL does not parse, when it does not
+    /// start with `http://` or `https://`, or when a header name or value
+    /// is invalid.
     pub fn build(self) -> Result<HttpExporter, ExporterConfigError> {
         let timeout = Duration::from_millis(self.timeout_ms);
-        Ok(HttpExporter {
+        let exporter = HttpExporter {
             url: self.url,
             method: self.method,
             headers: self.headers,
             operations_format: self.operations_format,
             max_record_size_bytes: self.max_record_size_bytes,
             sender: HttpSender::new(timeout),
-        })
+        };
+        check_request(
+            exporter.method.as_str(),
+            &exporter.url,
+            &exporter.request_headers(),
+        )
+        .map_err(|error| ExporterConfigError::new(format!("HttpExporter: {error}")))?;
+        Ok(exporter)
     }
 }
 
@@ -371,13 +387,44 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn an_invalid_url_is_an_export_error() {
-        let exporter = HttpExporter::builder("not a url").build().expect("built");
-        let error = exporter.export(&record(vec![])).await.unwrap_err();
+    #[test]
+    fn a_url_that_does_not_parse_is_a_build_error() {
+        let error = HttpExporter::builder("not a url").build().unwrap_err();
+        let text = error.to_string();
         assert!(
-            error.to_string().starts_with("HttpExporter: invalid URL"),
-            "{error}"
+            text.starts_with("invalid exporter configuration: HttpExporter: invalid URL: "),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_url_without_an_http_scheme_is_a_build_error() {
+        let error = HttpExporter::builder("htps://example.com/telemetry")
+            .build()
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid exporter configuration: HttpExporter: invalid URL: the URL must start with http:// or https://"
+        );
+    }
+
+    #[test]
+    fn an_invalid_header_is_a_build_error_that_omits_the_value() {
+        let name = HttpExporter::builder("http://x/")
+            .header("bad name", "v")
+            .build()
+            .unwrap_err();
+        assert_eq!(
+            name.to_string(),
+            "invalid exporter configuration: HttpExporter: invalid header \"bad name\""
+        );
+        let value = HttpExporter::builder("http://x/")
+            .header("Authorization", "secret\nvalue")
+            .build()
+            .unwrap_err();
+        assert_eq!(
+            value.to_string(),
+            "invalid exporter configuration: HttpExporter: invalid header \"Authorization\""
         );
     }
 }
