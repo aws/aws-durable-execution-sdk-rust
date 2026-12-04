@@ -1,21 +1,45 @@
 //! The exporters this crate ships.
 
+#[cfg(any(
+    feature = "cloudwatch-logs",
+    feature = "dynamodb",
+    feature = "firehose",
+    feature = "s3",
+    feature = "sqs"
+))]
+mod call_error;
 #[cfg(feature = "cloudwatch-logs")]
 mod cloudwatch_logs;
+#[cfg(feature = "dynamodb")]
+mod dynamodb;
+#[cfg(feature = "firehose")]
+mod firehose;
 #[cfg(feature = "http")]
 mod http;
 mod lambda_log;
 #[cfg(feature = "opensearch")]
 mod opensearch;
+#[cfg(feature = "s3")]
+mod s3;
+#[cfg(feature = "sqs")]
+mod sqs;
 
 #[cfg(feature = "cloudwatch-logs")]
 pub use cloudwatch_logs::{CloudWatchLogsExporter, CloudWatchLogsExporterBuilder};
+#[cfg(feature = "dynamodb")]
+pub use dynamodb::{DynamoDbExporter, DynamoDbExporterBuilder};
+#[cfg(feature = "firehose")]
+pub use firehose::{FirehoseExporter, FirehoseExporterBuilder};
 #[cfg(feature = "http")]
 pub use http::{HttpExporter, HttpExporterBuilder, HttpMethod};
 pub use lambda_log::LambdaLogExporter;
 #[cfg(feature = "opensearch")]
 pub use opensearch::{OpenSearchExporter, OpenSearchExporterBuilder};
+#[cfg(feature = "s3")]
+pub use s3::{S3Exporter, S3ExporterBuilder, S3Partitioning};
+#[cfg(feature = "sqs")]
+pub use sqs::{SqsExporter, SqsExporterBuilder};
 
-/// The default record size limit of `LambdaLogExporter` and
-/// `CloudWatchLogsExporter`.
+/// The default record size limit of `LambdaLogExporter`,
+/// `CloudWatchLogsExporter` and `SqsExporter`.
 pub const DEFAULT_MAX_RECORD_SIZE_BYTES: usize = 256_000;
