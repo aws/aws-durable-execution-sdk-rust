@@ -1,6 +1,9 @@
 //! The exporters this crate ships.
 
+#[cfg(feature = "aurora")]
+mod aurora;
 #[cfg(any(
+    feature = "aurora",
     feature = "cloudwatch-logs",
     feature = "dynamodb",
     feature = "firehose",
@@ -20,6 +23,8 @@ mod s3;
 #[cfg(feature = "sqs")]
 mod sqs;
 
+#[cfg(feature = "aurora")]
+pub use aurora::{AuroraEngine, AuroraExporter, AuroraExporterBuilder};
 #[cfg(feature = "cloudwatch-logs")]
 pub use cloudwatch_logs::{CloudWatchLogsExporter, CloudWatchLogsExporterBuilder};
 #[cfg(feature = "dynamodb")]
