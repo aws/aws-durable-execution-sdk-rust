@@ -6006,4 +6006,83 @@ mod pause_tests {
         assert!(delays.len() > 1, "jittered: {delays:?}");
         assert!(delays.iter().all(|d| (1..=160).contains(d)), "{delays:?}");
     }
+
+    /// An `on_pause` hook that calls a durable operation fails the invocation
+    /// with a context usage error instead of silently claiming an ID.
+    #[tokio::test]
+    async fn on_pause_calling_step_fails_with_context_usage_error() {
+        let client = pausing_client(Ok(()));
+        let ctx = context(&client, Vec::new());
+        let hook_ctx = ctx.clone();
+        let outcome = drive_failing_step_with_hook(&ctx, pause_on, move |_info| {
+            let hook_ctx = hook_ctx.clone();
+            async move {
+                let _ = hook_ctx.step(|_| async { Ok::<u32, BoxError>(1) }).await;
+                Ok(())
+            }
+        })
+        .await;
+        let InvocationOutcome::Failed { error } = &outcome else {
+            unreachable!("expected Failed with context usage error, got {outcome:?}");
+        };
+        assert_eq!(error.error_type(), Some("Error"));
+        let msg = error.error_message().unwrap_or_default();
+        assert!(msg.contains("context usage error in \"step\""), "{msg}");
+        assert!(msg.contains("on_pause"), "{msg}");
+    }
+
+    /// Even a durable operation constructed synchronously before the hook's
+    /// returned future is polled fails with a context usage error.
+    #[tokio::test]
+    async fn on_pause_sync_preamble_calling_wait_fails_with_context_usage_error() {
+        let client = pausing_client(Ok(()));
+        let ctx = context(&client, Vec::new());
+        let hook_ctx = ctx.clone();
+        let outcome = drive_failing_step_with_hook(&ctx, pause_on, move |_info| {
+            drop(hook_ctx.wait(Duration::from_secs(1)));
+            async { Ok(()) }
+        })
+        .await;
+        let InvocationOutcome::Failed { error } = &outcome else {
+            unreachable!("expected Failed with context usage error, got {outcome:?}");
+        };
+        assert_eq!(error.error_type(), Some("Error"));
+        let msg = error.error_message().unwrap_or_default();
+        assert!(msg.contains("context usage error in \"wait\""), "{msg}");
+        assert!(msg.contains("on_pause"), "{msg}");
+    }
+
+    /// An `on_pause` hook on a step inside `run_in_child_context` rejects
+    /// durable operations called on that child context too.
+    #[tokio::test]
+    async fn on_pause_in_child_context_rejects_child_ctx_operations() {
+        let client = pausing_client(Ok(()));
+        let ctx = context(&client, Vec::new());
+        let handler_ctx = ctx.clone();
+        let handler = handler_ctx.run_in_child_context(|child| async move {
+            let hook_ctx = child.clone();
+            let val = child
+                .step(|_| async { Err::<u32, BoxError>("down".into()) })
+                .name("s")
+                .semantics(StepSemantics::AtMostOnce)
+                .retry_strategy(pause_on)
+                .on_pause(move |_info| {
+                    drop(hook_ctx.wait(Duration::from_secs(1)));
+                    async { Ok(()) }
+                })
+                .await?;
+            Ok(val)
+        });
+        let signal = Arc::clone(ctx.coordinator());
+        let ownership = Arc::clone(ctx.task_ownership());
+        let outcome =
+            crate::driver::test_support::outcome_of(ctx.clone(), ownership, signal, handler).await;
+        let InvocationOutcome::Failed { error } = &outcome else {
+            unreachable!("expected Failed with context usage error, got {outcome:?}");
+        };
+        assert_eq!(error.error_type(), Some("Error"));
+        let msg = error.error_message().unwrap_or_default();
+        assert!(msg.contains("context usage error in \"wait\""), "{msg}");
+        assert!(msg.contains("on_pause"), "{msg}");
+    }
 }
