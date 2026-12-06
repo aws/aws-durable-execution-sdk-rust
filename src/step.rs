@@ -327,13 +327,16 @@ async fn run_on_pause(hook: &crate::OnPauseHook, info: StepPauseInfo) {
     let step_id = info.step_id.clone();
     let label = info.step_name.clone().unwrap_or_else(|| step_id.clone());
     let attempt = info.attempt;
-    if let Err(err) = hook(info).await {
-        tracing::warn!(
-            operation_id = %step_id,
-            "The on_pause hook of step \"{label}\" failed after attempt {attempt}: {err}. \
-             The execution stays paused."
-        );
-    }
+    crate::context::run_body(crate::context::ActiveBody::OnPause, async move {
+        if let Err(err) = hook(info).await {
+            tracing::warn!(
+                operation_id = %step_id,
+                "The on_pause hook of step \"{label}\" failed after attempt {attempt}: {err}. \
+                 The execution stays paused."
+            );
+        }
+    })
+    .await;
 }
 
 /// Wire sub-type for step operations.
