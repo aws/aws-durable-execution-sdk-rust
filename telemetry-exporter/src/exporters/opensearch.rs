@@ -9,10 +9,11 @@ use aws_durable_execution_sdk::BoxError;
 use aws_sigv4::http_request::{SignableBody, SignableRequest, SigningSettings, sign};
 use aws_sigv4::sign::v4;
 use aws_smithy_runtime_api::client::identity::Identity;
+use aws_smithy_types::base64;
 use aws_smithy_types::error::display::DisplayErrorContext;
 
 use crate::exporter::{ExportFuture, TelemetryExporter};
-use crate::http::HttpSender;
+use crate::http::{HttpSender, REDACTED};
 use crate::record::TelemetryRecord;
 use crate::render::{OperationsFormat, render_json};
 
@@ -84,7 +85,6 @@ impl fmt::Debug for Auth {
 ///     .build();
 /// # drop(exporter);
 /// ```
-#[derive(Debug)]
 pub struct OpenSearchExporter {
     endpoint: String,
     index_name: String,
@@ -96,7 +96,6 @@ pub struct OpenSearchExporter {
 }
 
 /// Builds an [`OpenSearchExporter`].
-#[derive(Debug)]
 #[must_use]
 pub struct OpenSearchExporterBuilder {
     endpoint: String,
@@ -105,6 +104,58 @@ pub struct OpenSearchExporterBuilder {
     auth: Auth,
     timeout_ms: u64,
     max_record_size_bytes: usize,
+}
+
+// The endpoint is a URL, and a URL can hold a credential in its user
+// information. A derived `Debug` would print it. So `Debug` is written by
+// hand, and prints `<redacted>` in place of the endpoint.
+//
+// Each `fmt` names every field in its pattern. So a new field does not
+// compile until `fmt` handles it.
+impl fmt::Debug for OpenSearchExporter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            endpoint: _,
+            index_name,
+            region,
+            auth,
+            max_record_size_bytes,
+            sender,
+            config,
+        } = self;
+        formatter
+            .debug_struct("OpenSearchExporter")
+            .field("endpoint", &REDACTED)
+            .field("index_name", index_name)
+            .field("region", region)
+            .field("auth", auth)
+            .field("max_record_size_bytes", max_record_size_bytes)
+            .field("sender", sender)
+            .field("config", config)
+            .finish()
+    }
+}
+
+impl fmt::Debug for OpenSearchExporterBuilder {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            endpoint: _,
+            index_name,
+            region,
+            auth,
+            timeout_ms,
+            max_record_size_bytes,
+        } = self;
+        formatter
+            .debug_struct("OpenSearchExporterBuilder")
+            .field("endpoint", &REDACTED)
+            .field("index_name", index_name)
+            .field("region", region)
+            .field("auth", auth)
+            .field("timeout_ms", timeout_ms)
+            .field("max_record_size_bytes", max_record_size_bytes)
+            .finish()
+    }
 }
 
 impl OpenSearchExporter {
@@ -149,7 +200,7 @@ impl OpenSearchExporter {
     ) -> Result<Vec<(String, String)>, BoxError> {
         match &self.auth {
             Auth::Basic { username, password } => {
-                let token = base64_encode(format!("{username}:{password}").as_bytes());
+                let token = base64::encode(format!("{username}:{password}"));
                 Ok(vec![("Authorization".to_owned(), format!("Basic {token}"))])
             }
             Auth::SigV4 => {
@@ -281,41 +332,6 @@ fn hex_digit(value: u8) -> char {
     char::from_digit(u32::from(value), 16)
         .expect("value is below 16")
         .to_ascii_uppercase()
-}
-
-/// The base64 character of the 6-bit `value`.
-fn base64_digit(value: u32) -> char {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    #[expect(
-        clippy::expect_used,
-        reason = "the caller masks the value to 6 bits, and the alphabet has 64 characters"
-    )]
-    let byte = usize::try_from(value)
-        .ok()
-        .and_then(|index| ALPHABET.get(index))
-        .expect("value is below 64");
-    char::from(*byte)
-}
-
-/// The standard base64 form of `bytes`, with padding.
-fn base64_encode(bytes: &[u8]) -> String {
-    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let group = chunk
-            .iter()
-            .enumerate()
-            .fold(0_u32, |group, (index, &byte)| {
-                group | (u32::from(byte) << (16 - 8 * index))
-            });
-        for index in 0..4 {
-            if index <= chunk.len() {
-                encoded.push(base64_digit((group >> (18 - 6 * index)) & 0x3f));
-            } else {
-                encoded.push('=');
-            }
-        }
-    }
-    encoded
 }
 
 impl OpenSearchExporterBuilder {
@@ -523,6 +539,27 @@ mod tests {
     }
 
     #[test]
+    fn debug_output_omits_the_endpoint() {
+        let builder = OpenSearchExporter::builder("https://user:url-secret@x.example");
+        let builder_text = format!("{builder:?}");
+        assert!(
+            builder_text.contains(r#"endpoint: "<redacted>""#),
+            "{builder_text}"
+        );
+        assert!(!builder_text.contains("url-secret"), "{builder_text}");
+        assert!(!builder_text.contains("x.example"), "{builder_text}");
+
+        let exporter = builder.build();
+        let exporter_text = format!("{exporter:?}");
+        assert!(
+            exporter_text.contains(r#"endpoint: "<redacted>""#),
+            "{exporter_text}"
+        );
+        assert!(!exporter_text.contains("url-secret"), "{exporter_text}");
+        assert!(!exporter_text.contains("x.example"), "{exporter_text}");
+    }
+
+    #[test]
     fn the_document_url_encodes_the_execution_arn() {
         let exporter = OpenSearchExporter::builder("https://x.example/")
             .index_name("idx")
@@ -539,23 +576,6 @@ mod tests {
             encode_uri_component("aZ09-_.!~*'() :/?#é"),
             "aZ09-_.!~*'()%20%3A%2F%3F%23%C3%A9"
         );
-    }
-
-    #[test]
-    fn base64_matches_the_standard_test_vectors() {
-        let cases = [
-            ("", ""),
-            ("f", "Zg=="),
-            ("fo", "Zm8="),
-            ("foo", "Zm9v"),
-            ("foob", "Zm9vYg=="),
-            ("fooba", "Zm9vYmE="),
-            ("foobar", "Zm9vYmFy"),
-        ];
-        for (text, expected) in cases {
-            assert_eq!(base64_encode(text.as_bytes()), expected, "{text:?}");
-        }
-        assert_eq!(base64_encode(&[0xfb, 0xff, 0xfe]), "+//+");
     }
 
     #[test]
@@ -627,12 +647,14 @@ mod tests {
             request.starts_with(&format!("PUT /idx/_doc/{ENCODED_ARN} HTTP/1.1\r\n")),
             "{request}"
         );
+        let authorization = header_values(&request, "authorization");
+        assert_eq!(authorization.len(), 1, "{request}");
+        let token = authorization[0]
+            .strip_prefix("Basic ")
+            .expect("the basic scheme");
         assert_eq!(
-            header_values(&request, "authorization"),
-            [format!(
-                "Basic {}",
-                base64_encode(format!("user:{password}").as_bytes())
-            )]
+            base64::decode(token).expect("base64"),
+            format!("user:{password}").into_bytes()
         );
         assert_eq!(
             header_values(&request, "content-type"),
