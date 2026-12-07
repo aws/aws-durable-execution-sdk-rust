@@ -13,7 +13,7 @@ use aws_smithy_types::base64;
 use aws_smithy_types::error::display::DisplayErrorContext;
 
 use crate::exporter::{ExportFuture, TelemetryExporter};
-use crate::http::HttpSender;
+use crate::http::{HttpSender, REDACTED};
 use crate::record::TelemetryRecord;
 use crate::render::{OperationsFormat, render_json};
 
@@ -85,7 +85,6 @@ impl fmt::Debug for Auth {
 ///     .build();
 /// # drop(exporter);
 /// ```
-#[derive(Debug)]
 pub struct OpenSearchExporter {
     endpoint: String,
     index_name: String,
@@ -97,7 +96,6 @@ pub struct OpenSearchExporter {
 }
 
 /// Builds an [`OpenSearchExporter`].
-#[derive(Debug)]
 #[must_use]
 pub struct OpenSearchExporterBuilder {
     endpoint: String,
@@ -106,6 +104,58 @@ pub struct OpenSearchExporterBuilder {
     auth: Auth,
     timeout_ms: u64,
     max_record_size_bytes: usize,
+}
+
+// The endpoint is a URL, and a URL can hold a credential in its user
+// information. A derived `Debug` would print it. So `Debug` is written by
+// hand, and prints `<redacted>` in place of the endpoint.
+//
+// Each `fmt` names every field in its pattern. So a new field does not
+// compile until `fmt` handles it.
+impl fmt::Debug for OpenSearchExporter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            endpoint: _,
+            index_name,
+            region,
+            auth,
+            max_record_size_bytes,
+            sender,
+            config,
+        } = self;
+        formatter
+            .debug_struct("OpenSearchExporter")
+            .field("endpoint", &REDACTED)
+            .field("index_name", index_name)
+            .field("region", region)
+            .field("auth", auth)
+            .field("max_record_size_bytes", max_record_size_bytes)
+            .field("sender", sender)
+            .field("config", config)
+            .finish()
+    }
+}
+
+impl fmt::Debug for OpenSearchExporterBuilder {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            endpoint: _,
+            index_name,
+            region,
+            auth,
+            timeout_ms,
+            max_record_size_bytes,
+        } = self;
+        formatter
+            .debug_struct("OpenSearchExporterBuilder")
+            .field("endpoint", &REDACTED)
+            .field("index_name", index_name)
+            .field("region", region)
+            .field("auth", auth)
+            .field("timeout_ms", timeout_ms)
+            .field("max_record_size_bytes", max_record_size_bytes)
+            .finish()
+    }
 }
 
 impl OpenSearchExporter {
@@ -486,6 +536,27 @@ mod tests {
         assert!(text.contains("user"), "{text}");
         assert!(!text.contains(&password), "{text}");
         assert!(format!("{:?}", Auth::SigV4).contains("SigV4"));
+    }
+
+    #[test]
+    fn debug_output_omits_the_endpoint() {
+        let builder = OpenSearchExporter::builder("https://user:url-secret@x.example");
+        let builder_text = format!("{builder:?}");
+        assert!(
+            builder_text.contains(r#"endpoint: "<redacted>""#),
+            "{builder_text}"
+        );
+        assert!(!builder_text.contains("url-secret"), "{builder_text}");
+        assert!(!builder_text.contains("x.example"), "{builder_text}");
+
+        let exporter = builder.build();
+        let exporter_text = format!("{exporter:?}");
+        assert!(
+            exporter_text.contains(r#"endpoint: "<redacted>""#),
+            "{exporter_text}"
+        );
+        assert!(!exporter_text.contains("url-secret"), "{exporter_text}");
+        assert!(!exporter_text.contains("x.example"), "{exporter_text}");
     }
 
     #[test]
