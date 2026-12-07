@@ -6,7 +6,6 @@
 //! crates that this module uses.
 
 use std::error::Error;
-use std::fmt;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -145,10 +144,16 @@ pub(crate) const REDACTED: &str = "<redacted>";
 /// A header value can hold a credential, such as a bearer token. A log line
 /// that prints an exporter with `{:?}` would then hold the credential. So
 /// an exporter formats its headers through this type.
+///
+/// Only an exporter that takes headers from the caller uses this type. An
+/// unused type fails the lint. So the type is compiled only for the feature
+/// of such an exporter.
+#[cfg(feature = "http")]
 pub(crate) struct RedactedHeaders<'a>(pub(crate) &'a [(String, String)]);
 
-impl fmt::Debug for RedactedHeaders<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+#[cfg(feature = "http")]
+impl std::fmt::Debug for RedactedHeaders<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_map()
             .entries(self.0.iter().map(|(name, _)| (name, REDACTED)))
