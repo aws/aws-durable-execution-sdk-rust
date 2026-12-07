@@ -1,12 +1,13 @@
 //! Sends records to an OpenTelemetry endpoint as OTLP logs.
 
+use std::fmt;
 use std::time::Duration;
 
 use aws_durable_execution_sdk::BoxError;
 use serde_json::{Value, json};
 
 use crate::exporter::{ExportFuture, TelemetryExporter};
-use crate::http::HttpSender;
+use crate::http::{HttpSender, REDACTED, RedactedHeaders};
 use crate::record::{ExecutionStatus, TelemetryRecord};
 use crate::render::{OperationsFormat, render_json};
 use crate::timestamp::parse_iso_ms_any_precision;
@@ -70,7 +71,6 @@ pub enum OtlpProtocol {
 /// # drop(exporter);
 /// # Ok::<(), aws_durable_execution_sdk::BoxError>(())
 /// ```
-#[derive(Debug)]
 pub struct OtelExporter {
     endpoint: String,
     headers: Vec<(String, String)>,
@@ -80,7 +80,6 @@ pub struct OtelExporter {
 }
 
 /// Builds an [`OtelExporter`].
-#[derive(Debug)]
 #[must_use]
 pub struct OtelExporterBuilder {
     endpoint: String,
@@ -89,6 +88,55 @@ pub struct OtelExporterBuilder {
     timeout_ms: u64,
     operations_format: OperationsFormat,
     max_record_size_bytes: usize,
+}
+
+// The endpoint can hold a credential, in its user information or its
+// query. A header value can hold one too, such as a bearer token. A derived
+// `Debug` would print both. So `Debug` is written by hand, and prints
+// neither.
+//
+// Each `fmt` names every field in its pattern. So a new field does not
+// compile until `fmt` handles it.
+impl fmt::Debug for OtelExporter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            endpoint: _,
+            headers,
+            operations_format,
+            max_record_size_bytes,
+            sender,
+        } = self;
+        formatter
+            .debug_struct("OtelExporter")
+            .field("endpoint", &REDACTED)
+            .field("headers", &RedactedHeaders(headers))
+            .field("operations_format", operations_format)
+            .field("max_record_size_bytes", max_record_size_bytes)
+            .field("sender", sender)
+            .finish()
+    }
+}
+
+impl fmt::Debug for OtelExporterBuilder {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            endpoint: _,
+            headers,
+            protocol,
+            timeout_ms,
+            operations_format,
+            max_record_size_bytes,
+        } = self;
+        formatter
+            .debug_struct("OtelExporterBuilder")
+            .field("endpoint", &REDACTED)
+            .field("headers", &RedactedHeaders(headers))
+            .field("protocol", protocol)
+            .field("timeout_ms", timeout_ms)
+            .field("operations_format", operations_format)
+            .field("max_record_size_bytes", max_record_size_bytes)
+            .finish()
+    }
 }
 
 impl OtelExporter {
@@ -539,6 +587,37 @@ mod tests {
         assert!(out.truncated);
         assert!(exporter.payload(&out).expect("payload").len() <= limit);
         assert!(out.operations.iter().any(|o| o.truncated));
+    }
+
+    #[test]
+    fn debug_output_omits_the_endpoint_and_each_header_value() {
+        let builder =
+            OtelExporter::builder("https://user:url-secret@example.com/v1/logs?key=url-secret")
+                .header("Authorization", "Bearer header-secret");
+        let builder_text = format!("{builder:?}");
+        assert!(
+            builder_text.contains(r#"endpoint: "<redacted>""#),
+            "{builder_text}"
+        );
+        assert!(
+            builder_text.contains(r#""Authorization": "<redacted>""#),
+            "{builder_text}"
+        );
+        assert!(!builder_text.contains("secret"), "{builder_text}");
+        assert!(!builder_text.contains("example.com"), "{builder_text}");
+
+        let exporter = builder.build().expect("built");
+        let exporter_text = format!("{exporter:?}");
+        assert!(
+            exporter_text.contains(r#"endpoint: "<redacted>""#),
+            "{exporter_text}"
+        );
+        assert!(
+            exporter_text.contains(r#""Authorization": "<redacted>""#),
+            "{exporter_text}"
+        );
+        assert!(!exporter_text.contains("secret"), "{exporter_text}");
+        assert!(!exporter_text.contains("example.com"), "{exporter_text}");
     }
 
     #[tokio::test]
