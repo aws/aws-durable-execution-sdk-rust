@@ -48,6 +48,7 @@ standard output. Lambda sends standard output to the function's log group.
 | `LambdaLogExporter` (default) | None | Standard output, one JSON line per record | None |
 | `CloudWatchLogsExporter` | `cloudwatch-logs` | An existing log group you choose, one stream per UTC day | `logs:CreateLogStream`, `logs:PutLogEvents` |
 | `DynamoDbExporter` | `dynamodb` | A `DynamoDB` table you choose, one item per record | `dynamodb:PutItem` |
+| `ElasticExporter` | `elastic` | An Elastic index (Elastic Cloud or self-managed Elasticsearch), one document per execution | None |
 | `FirehoseExporter` | `firehose` | A Firehose delivery stream you choose, one newline-terminated JSON record per call | `firehose:PutRecord` |
 | `HttpExporter` | `http` | An HTTP or HTTPS endpoint, one `POST` or `PUT` per record | None |
 | `OpenSearchExporter` | `opensearch` | An Amazon OpenSearch Service index, one document per execution | `es:ESHttpPut` on the index (with the default `SigV4` authentication) |
@@ -67,7 +68,7 @@ is behind its own feature, so a build compiles only the clients of the
 exporters it enables. To use an exporter, enable its feature:
 
 ```toml
-aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["cloudwatch-logs", "dynamodb", "firehose", "http", "opensearch", "s3", "sqs"] }
+aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["cloudwatch-logs", "dynamodb", "elastic", "firehose", "http", "opensearch", "s3", "sqs"] }
 ```
 
 `DynamoDbExporter` writes each record as one item. The item has the
@@ -111,16 +112,35 @@ The exporter does not create the index. Any status outside 200 to 299 is an
 export error that names the status and includes the first 500 characters of
 the response body.
 
+`ElasticExporter` sends `PUT {endpoint}/{index}/_doc/{execution ARN}` with
+the `operations` array form of the record as the body. The ARN is
+percent-encoded. A later record of the same execution replaces the document.
+The destination is Elastic Cloud Hosted, Elastic Cloud Serverless or a
+self-managed Elasticsearch cluster. It uses no AWS signing. It has these
+builder methods:
+
+| Builder method | Default | Effect |
+| --- | --- | --- |
+| `index_name` | `durable-execution-telemetry` | The index to write to. |
+| `api_key` | Empty | Sends `Authorization: ApiKey <value>`. The value is the `encoded` field of the `POST /_security/api_key` response, the base64 form of `id:api_key`. An exporter with an empty key fails every export. |
+| `basic_auth` | API key | Sends HTTP basic authentication instead. |
+| `timeout_ms` | `10000` | Fails a request that does not finish in this time. |
+| `max_record_size_bytes` | `10000000` | Truncates a larger record before sending. |
+
+The exporter does not create the index, a template or a lifecycle policy.
+Any status outside 200 to 299 is an export error that names the status and
+includes the first 500 characters of the response body.
+
 `LambdaLogExporter`, `CloudWatchLogsExporter` and `DynamoDbExporter` write
-the `operationsByName` form of the record. `S3Exporter` and
-`OpenSearchExporter` write the `operations` array. `SqsExporter`,
+the `operationsByName` form of the record. `S3Exporter`,
+`OpenSearchExporter` and `ElasticExporter` write the `operations` array. `SqsExporter`,
 `FirehoseExporter` and `HttpExporter` write the `operations` array by
 default, and each builder's `operations_format` method changes that.
 `DynamoDbExporter` truncates a record larger than 400,000 bytes by default.
 `FirehoseExporter` truncates a record larger than 1,000,000 bytes by
 default. `S3Exporter` truncates a record larger than 5,000,000 bytes by
-default. `OpenSearchExporter` truncates a record larger than 10,000,000
-bytes by default. `HttpExporter` does not truncate unless you set
+default. `OpenSearchExporter` and `ElasticExporter` truncate a record larger than
+10,000,000 bytes by default. `HttpExporter` does not truncate unless you set
 `max_record_size_bytes`. Each other exporter truncates a record larger than
 256,000 bytes by default. Truncation drops operation results first, then
 whole operations, then the input, then the output. A truncated record

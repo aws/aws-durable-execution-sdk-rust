@@ -55,6 +55,8 @@ workspace = true
 cloudwatch-logs = ["dep:aws-config", "dep:aws-sdk-cloudwatchlogs", "dep:aws-smithy-types"]
 # Enables `DynamoDbExporter`.
 dynamodb = ["dep:aws-config", "dep:aws-sdk-dynamodb", "dep:aws-smithy-types"]
+# Enables `ElasticExporter`.
+elastic = ["http-client"]
 # Enables `FirehoseExporter`.
 firehose = ["dep:aws-config", "dep:aws-sdk-firehose", "dep:aws-smithy-types"]
 # Enables `HttpExporter`.

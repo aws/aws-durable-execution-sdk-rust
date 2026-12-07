@@ -45,6 +45,7 @@
 //! | --- | --- |
 //! | `cloudwatch-logs` | `CloudWatchLogsExporter`, which writes to a log group of your choice |
 //! | `dynamodb` | `DynamoDbExporter`, which writes each record as an item of a table |
+//! | `elastic` | `ElasticExporter`, which indexes each record in Elastic |
 //! | `firehose` | `FirehoseExporter`, which sends each record to a Firehose delivery stream |
 //! | `http` | `HttpExporter`, which sends each record to an HTTP endpoint |
 //! | `opensearch` | `OpenSearchExporter`, which indexes each record in Amazon `OpenSearch` Service |
@@ -80,6 +81,8 @@ pub use exporters::{CloudWatchLogsExporter, CloudWatchLogsExporterBuilder};
 pub use exporters::{DEFAULT_MAX_RECORD_SIZE_BYTES, LambdaLogExporter};
 #[cfg(feature = "dynamodb")]
 pub use exporters::{DynamoDbExporter, DynamoDbExporterBuilder};
+#[cfg(feature = "elastic")]
+pub use exporters::{ElasticExporter, ElasticExporterBuilder};
 #[cfg(feature = "firehose")]
 pub use exporters::{FirehoseExporter, FirehoseExporterBuilder};
 #[cfg(feature = "http")]

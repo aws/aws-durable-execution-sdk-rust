@@ -12,6 +12,8 @@ mod call_error;
 mod cloudwatch_logs;
 #[cfg(feature = "dynamodb")]
 mod dynamodb;
+#[cfg(feature = "elastic")]
+mod elastic;
 #[cfg(feature = "firehose")]
 mod firehose;
 #[cfg(feature = "http")]
@@ -28,6 +30,8 @@ mod sqs;
 pub use cloudwatch_logs::{CloudWatchLogsExporter, CloudWatchLogsExporterBuilder};
 #[cfg(feature = "dynamodb")]
 pub use dynamodb::{DynamoDbExporter, DynamoDbExporterBuilder};
+#[cfg(feature = "elastic")]
+pub use elastic::{ElasticExporter, ElasticExporterBuilder};
 #[cfg(feature = "firehose")]
 pub use firehose::{FirehoseExporter, FirehoseExporterBuilder};
 #[cfg(feature = "http")]
