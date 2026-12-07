@@ -131,6 +131,19 @@ The exporter does not create the index, a template or a lifecycle policy.
 Any status outside 200 to 299 is an export error that names the status and
 includes the first 500 characters of the response body.
 
+Elasticsearch dynamically maps `executionArn` as text with a `keyword`
+subfield. Exact-match queries and aggregations use `executionArn.keyword`.
+For a stable mapping, create an index template that maps `executionArn` as
+`keyword` before the first export.
+
+`index_name` must be a regular index or an alias, not a data stream. A data
+stream accepts only `create` operations, so it rejects the overwrite-by-id
+call the exporter sends.
+
+The exporter uses the platform trust store and has no per-exporter CA option.
+For a self-managed cluster with a private CA, install the CA in the OS trust
+store or set `SSL_CERT_FILE` to the CA file (verified on Linux).
+
 `LambdaLogExporter`, `CloudWatchLogsExporter` and `DynamoDbExporter` write
 the `operationsByName` form of the record. `S3Exporter`,
 `OpenSearchExporter` and `ElasticExporter` write the `operations` array. `SqsExporter`,
