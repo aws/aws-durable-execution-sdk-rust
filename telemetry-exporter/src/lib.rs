@@ -61,7 +61,10 @@ mod config;
 mod contain;
 mod exporter;
 mod exporters;
-#[cfg(feature = "http-client")]
+// The gate lists each feature whose exporter calls the sender. The
+// `http-client` feature alone compiles no exporter. So a gate on
+// `http-client` would compile a sender that no code calls.
+#[cfg(feature = "http")]
 mod http;
 mod plugin;
 mod record;
