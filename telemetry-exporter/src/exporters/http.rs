@@ -1,11 +1,12 @@
 //! Sends records to an HTTP endpoint.
 
+use std::fmt;
 use std::time::Duration;
 
 use aws_durable_execution_sdk::BoxError;
 
 use crate::exporter::{ExportFuture, TelemetryExporter};
-use crate::http::HttpSender;
+use crate::http::{HttpSender, REDACTED, RedactedHeaders};
 use crate::record::TelemetryRecord;
 use crate::render::{OperationsFormat, render_json};
 
@@ -64,7 +65,6 @@ impl HttpMethod {
 ///     .build();
 /// # drop(exporter);
 /// ```
-#[derive(Debug)]
 pub struct HttpExporter {
     url: String,
     method: HttpMethod,
@@ -75,7 +75,6 @@ pub struct HttpExporter {
 }
 
 /// Builds an [`HttpExporter`].
-#[derive(Debug)]
 #[must_use]
 pub struct HttpExporterBuilder {
     url: String,
@@ -84,6 +83,56 @@ pub struct HttpExporterBuilder {
     timeout_ms: u64,
     operations_format: OperationsFormat,
     max_record_size_bytes: Option<usize>,
+}
+
+// The URL can hold a credential, in its user information or its query. A
+// header value can hold one too, such as a bearer token. A derived `Debug`
+// would print both. So `Debug` is written by hand, and prints neither.
+//
+// Each `fmt` names every field in its pattern. So a new field does not
+// compile until `fmt` handles it.
+impl fmt::Debug for HttpExporter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            url: _,
+            method,
+            headers,
+            operations_format,
+            max_record_size_bytes,
+            sender,
+        } = self;
+        formatter
+            .debug_struct("HttpExporter")
+            .field("url", &REDACTED)
+            .field("method", method)
+            .field("headers", &RedactedHeaders(headers))
+            .field("operations_format", operations_format)
+            .field("max_record_size_bytes", max_record_size_bytes)
+            .field("sender", sender)
+            .finish()
+    }
+}
+
+impl fmt::Debug for HttpExporterBuilder {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            url: _,
+            method,
+            headers,
+            timeout_ms,
+            operations_format,
+            max_record_size_bytes,
+        } = self;
+        formatter
+            .debug_struct("HttpExporterBuilder")
+            .field("url", &REDACTED)
+            .field("method", method)
+            .field("headers", &RedactedHeaders(headers))
+            .field("timeout_ms", timeout_ms)
+            .field("operations_format", operations_format)
+            .field("max_record_size_bytes", max_record_size_bytes)
+            .finish()
+    }
 }
 
 impl HttpExporter {
@@ -232,6 +281,36 @@ mod tests {
         assert_eq!(exporter.sender.timeout(), Duration::from_millis(250));
         assert_eq!(exporter.max_record_size_bytes(), Some(99));
         assert_eq!(exporter.operations_format(), OperationsFormat::ByName);
+    }
+
+    #[test]
+    fn debug_output_omits_the_url_and_each_header_value() {
+        let builder = HttpExporter::builder("https://user:url-secret@example.com/t?key=url-secret")
+            .header("Authorization", "Bearer header-secret");
+        let builder_text = format!("{builder:?}");
+        assert!(
+            builder_text.contains(r#"url: "<redacted>""#),
+            "{builder_text}"
+        );
+        assert!(
+            builder_text.contains(r#""Authorization": "<redacted>""#),
+            "{builder_text}"
+        );
+        assert!(!builder_text.contains("secret"), "{builder_text}");
+        assert!(!builder_text.contains("example.com"), "{builder_text}");
+
+        let exporter = builder.build();
+        let exporter_text = format!("{exporter:?}");
+        assert!(
+            exporter_text.contains(r#"url: "<redacted>""#),
+            "{exporter_text}"
+        );
+        assert!(
+            exporter_text.contains(r#""Authorization": "<redacted>""#),
+            "{exporter_text}"
+        );
+        assert!(!exporter_text.contains("secret"), "{exporter_text}");
+        assert!(!exporter_text.contains("example.com"), "{exporter_text}");
     }
 
     #[tokio::test]
