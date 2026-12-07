@@ -1,8 +1,9 @@
 //! Sends one HTTP request and returns the status and the response body.
 //!
 //! An exporter that sends HTTP requests uses [`HttpSender`]. The module is
-//! compiled when the `http-client` feature is on. Every feature that
-//! enables an HTTP exporter lists `http-client`.
+//! compiled when the feature of such an exporter is on. The gate is on
+//! `mod http` in `src/lib.rs`. The `http-client` feature enables the
+//! crates that this module uses.
 
 use std::error::Error;
 use std::fmt;
