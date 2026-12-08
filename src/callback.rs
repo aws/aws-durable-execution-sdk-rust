@@ -474,6 +474,7 @@ pub(crate) struct WaitForCallbackExecution<O, F, S> {
     pub(crate) heartbeat: Option<Duration>,
     pub(crate) submitter: F,
     pub(crate) submitter_retry: Option<crate::RetryStrategy>,
+    pub(crate) submitter_on_pause: Option<crate::OnPauseHook>,
     pub(crate) serdes: S,
     pub(crate) _marker: std::marker::PhantomData<O>,
 }
@@ -522,6 +523,7 @@ where
             heartbeat,
             submitter,
             submitter_retry,
+            submitter_on_pause,
             serdes,
             ..
         } = self;
@@ -534,6 +536,7 @@ where
             heartbeat,
             submitter,
             submitter_retry,
+            submitter_on_pause,
         };
         (core, rest, serdes)
     }
@@ -591,6 +594,7 @@ where
             heartbeat,
             submitter,
             submitter_retry,
+            submitter_on_pause,
         } = rest;
         let core_admission = std::sync::Arc::clone(core.ctx.admission());
         let core_wire_id = core.op_id.wire().to_owned();
@@ -616,6 +620,7 @@ where
                         heartbeat,
                         submitter,
                         submitter_retry,
+                        submitter_on_pause,
                     ),
                 )
                 .instrument(child_span)
@@ -661,6 +666,7 @@ where
                             heartbeat,
                             submitter,
                             submitter_retry,
+                            submitter_on_pause,
                         )
                         .await;
                         drop(scope);
@@ -698,6 +704,7 @@ struct WfcbBody<F> {
     heartbeat: Option<Duration>,
     submitter: F,
     submitter_retry: Option<crate::RetryStrategy>,
+    submitter_on_pause: Option<crate::OnPauseHook>,
 }
 
 /// The names the plugin hooks report for the inner operations of a
@@ -1041,6 +1048,7 @@ async fn run_wfcb_body<F>(
     heartbeat: Option<Duration>,
     submitter: F,
     submitter_retry: Option<crate::RetryStrategy>,
+    submitter_on_pause: Option<crate::OnPauseHook>,
 ) -> Result<String, OperationError>
 where
     F: Submitter,
@@ -1074,6 +1082,7 @@ where
         semantics: child_ctx.default_step_semantics(),
         sub_type: crate::OperationSubType::STEP,
         plugin_name: plugin_names.submitter,
+        on_pause: submitter_on_pause,
         closure: move |step_ctx: StepContext| async move {
             (submitter)(step_ctx, callback_id).await?;
             Ok(())
@@ -2159,6 +2168,7 @@ mod tests {
             heartbeat: None,
             submitter: |_sc: StepContext, _id: String| async { Ok::<(), BoxError>(()) },
             submitter_retry: None,
+            submitter_on_pause: None,
             serdes: crate::serdes::JsonSerdes,
             _marker: std::marker::PhantomData,
         };
@@ -2186,6 +2196,7 @@ mod tests {
             heartbeat: None,
             submitter: |_sc: StepContext, _id: String| async { Ok::<(), BoxError>(()) },
             submitter_retry: None,
+            submitter_on_pause: None,
             serdes: crate::serdes::JsonSerdes,
             _marker: std::marker::PhantomData,
         };
@@ -2217,6 +2228,7 @@ mod tests {
             heartbeat: None,
             submitter: |_sc: StepContext, _id: String| async { Ok::<(), BoxError>(()) },
             submitter_retry: None,
+            submitter_on_pause: None,
             serdes: crate::serdes::JsonSerdes,
             _marker: std::marker::PhantomData,
         };
@@ -2254,6 +2266,7 @@ mod tests {
                 Err::<(), BoxError>("submitter exploded".into())
             },
             submitter_retry: None,
+            submitter_on_pause: None,
             serdes: crate::serdes::JsonSerdes,
             _marker: std::marker::PhantomData,
         };
@@ -2389,6 +2402,7 @@ mod tests {
                 async { Ok::<(), BoxError>(()) }
             },
             submitter_retry: None,
+            submitter_on_pause: None,
             serdes: crate::serdes::JsonSerdes,
             _marker: std::marker::PhantomData,
         };
@@ -2544,6 +2558,7 @@ mod tests {
                 async { Ok::<(), BoxError>(()) }
             },
             submitter_retry: None,
+            submitter_on_pause: None,
             serdes: crate::serdes::JsonSerdes,
             _marker: std::marker::PhantomData,
         };
@@ -2591,6 +2606,7 @@ mod tests {
                 Err::<(), BoxError>("submission failed".into())
             },
             submitter_retry: None,
+            submitter_on_pause: None,
             serdes: crate::serdes::JsonSerdes,
             _marker: std::marker::PhantomData,
         };
@@ -2653,6 +2669,7 @@ mod tests {
             submitter_retry: Some(Box::new(|_err: &crate::StepError, _attempt: u32| {
                 crate::RetryDecision::Stop
             })),
+            submitter_on_pause: None,
             serdes: crate::serdes::JsonSerdes,
             _marker: std::marker::PhantomData,
         };
@@ -2704,6 +2721,7 @@ mod tests {
                 async { Ok::<(), BoxError>(()) }
             },
             submitter_retry: None,
+            submitter_on_pause: None,
             serdes: crate::serdes::JsonSerdes,
             _marker: std::marker::PhantomData,
         };
@@ -3042,6 +3060,7 @@ mod tests {
             heartbeat: None,
             submitter: |_sc: StepContext, _id: String| async { Ok::<(), BoxError>(()) },
             submitter_retry: None,
+            submitter_on_pause: None,
             serdes: MarkerSerdes,
             _marker: std::marker::PhantomData,
         };
@@ -3189,6 +3208,7 @@ mod tests {
             heartbeat: None,
             submitter: |_sc: StepContext, _id: String| async { Ok::<(), BoxError>(()) },
             submitter_retry: None,
+            submitter_on_pause: None,
             serdes,
             _marker: std::marker::PhantomData,
         };
@@ -3248,6 +3268,7 @@ mod tests {
                 Err::<(), BoxError>("a replay must not run the submitter".into())
             },
             submitter_retry: None,
+            submitter_on_pause: None,
             serdes,
             _marker: std::marker::PhantomData,
         };
@@ -3329,6 +3350,7 @@ mod tests {
             heartbeat: None,
             submitter: |_sc: StepContext, _id: String| async { Ok::<(), BoxError>(()) },
             submitter_retry: None,
+            submitter_on_pause: None,
             serdes: MarkedDecodeFailure,
             _marker: std::marker::PhantomData,
         };
@@ -3421,6 +3443,7 @@ mod tests {
             heartbeat: None,
             submitter: |_sc: StepContext, _id: String| async { Ok::<(), BoxError>(()) },
             submitter_retry: None,
+            submitter_on_pause: None,
             serdes: crate::serdes::JsonSerdes,
             _marker: std::marker::PhantomData,
         };
@@ -3926,6 +3949,7 @@ mod tests {
             heartbeat: None,
             submitter: |_sc: StepContext, _id: String| async { Ok::<(), BoxError>(()) },
             submitter_retry: None,
+            submitter_on_pause: None,
             serdes: crate::serdes::JsonSerdes,
             _marker: std::marker::PhantomData,
         };
@@ -4227,6 +4251,7 @@ mod tests {
             heartbeat: None,
             submitter: |_sc: StepContext, _id: String| async { Ok::<(), BoxError>(()) },
             submitter_retry: None,
+            submitter_on_pause: None,
             serdes: crate::serdes::JsonSerdes,
             _marker: std::marker::PhantomData,
         };
@@ -4326,6 +4351,7 @@ mod tests {
             heartbeat: None,
             submitter: |_sc: StepContext, _id: String| async { Ok::<(), BoxError>(()) },
             submitter_retry: None,
+            submitter_on_pause: None,
             serdes: crate::serdes::JsonSerdes,
             _marker: std::marker::PhantomData,
         };

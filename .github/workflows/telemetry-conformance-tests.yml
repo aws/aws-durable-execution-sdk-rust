@@ -1,0 +1,97 @@
+name: Telemetry Conformance Tests
+
+# Builds the Durable Execution Telemetry conformance handlers in
+# conformance/telemetry/. The shared telemetry-suite workflow of
+# aws-durable-execution-conformance-tests deploys them, runs them, and
+# validates the records in CloudWatch Logs.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "telemetry-exporter/**"
+      - "conformance/telemetry/**"
+      - "conformance/Cargo.toml"
+      - "conformance/Cargo.lock"
+      - "conformance/build_examples.sh"
+      - "scripts/telemetry-conformance-setup.sh"
+      - "scripts/tools.sh"
+      - ".github/workflows/telemetry-conformance-tests.yml"
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "telemetry-exporter/**"
+      - "conformance/telemetry/**"
+      - "conformance/Cargo.toml"
+      - "conformance/Cargo.lock"
+      - "conformance/build_examples.sh"
+      - "scripts/telemetry-conformance-setup.sh"
+      - "scripts/tools.sh"
+      - ".github/workflows/telemetry-conformance-tests.yml"
+  workflow_dispatch:
+    inputs:
+      aws_region:
+        description: AWS region
+        required: true
+        default: us-west-2
+        type: string
+      conformance_test_ref:
+        description: Optional conformance test commit SHA or branch name. Empty uses the shared workflow commit.
+        required: false
+        type: string
+        default: ""
+
+# A branch has at most one running run and one pending run. A new run
+# replaces the pending run and waits for the running run. The running run is
+# not cancelled, because it can be deploying the stack that every branch
+# shares.
+concurrency:
+  group: ${{ github.head_ref || github.ref_name || github.run_id }}-telemetry-conformance
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  telemetry:
+    # Fork and Dependabot pull requests cannot read the test account's
+    # secrets. So the job runs for every other event, and for pull requests
+    # from branches of this repository by other actors.
+    if: github.event_name != 'pull_request' || (github.actor != 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository)
+    permissions:
+      contents: read
+      id-token: write
+    # The shared workflow checks out the conformance repository at this
+    # SHA, unless conformance_test_ref names another revision. So the pin
+    # selects the workflow steps, the runner and the requirements together.
+    # Advance the pin in the same change that adds the handlers for the
+    # requirements the new revision has.
+    uses: aws/aws-durable-execution-conformance-tests/.github/workflows/telemetry-suite.yml@db296f5bc6b8b7d5b05071b3a34f453897fdb96d
+    with:
+      language: rust
+      resource_prefix: rust
+      sdk_repository: aws/aws-durable-execution-sdk-rust
+      sdk_ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      # The path is relative to the conformance checkout. The shared workflow
+      # checks this repository out at .build/durable-sdk.
+      examples_dir: .build/durable-sdk/conformance/telemetry
+      conformance_test_ref: ${{ inputs.conformance_test_ref }}
+      aws_region: ${{ inputs.aws_region || 'us-west-2' }}
+      runs_on: codebuild-github-actions-runner-${{ github.run_id }}-${{ github.run_attempt }}
+      timeout_minutes: 50
+      setup_command: |
+        . "$SDK_CHECKOUT/scripts/telemetry-conformance-setup.sh"
+      # SAM builds each provided.al2023 function with BuildMethod: makefile.
+      # The generated Makefile only copies publish/<handler>/bootstrap. So
+      # the binaries must exist before the runner calls sam build.
+      prepare_command: |
+        sh "$SDK_CHECKOUT/conformance/build_examples.sh" telemetry
+    secrets:
+      CONFORMANCE_TEST_ROLE_ARN: ${{ secrets.TEST_ROLE_ARN }}
+      CONFORMANCE_TEST_ACCOUNT_ID: ${{ secrets.TEST_ACCOUNT_ID }}
+      CONFORMANCE_TEST_LAMBDA_EXECUTION_ROLE_ARN: ${{ secrets.TEST_LAMBDA_EXECUTION_ROLE_ARN }}

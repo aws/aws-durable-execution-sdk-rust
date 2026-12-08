@@ -467,6 +467,7 @@ mod tests {
             semantics: StepSemantics::AtLeastOnce,
             sub_type: crate::OperationSubType::STEP,
             plugin_name: None,
+            on_pause: None,
             closure: |_| async { Ok(1_u32) },
             _marker: std::marker::PhantomData,
         };
@@ -676,6 +677,7 @@ mod tests {
             semantics: StepSemantics::AtMostOnce,
             sub_type: crate::OperationSubType::STEP,
             plugin_name: None,
+            on_pause: None,
             closure: |_| async { Ok(1_u32) },
             _marker: std::marker::PhantomData,
         }
