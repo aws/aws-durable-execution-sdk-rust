@@ -50,6 +50,7 @@
 //! | `file` | `FileExporter`, which writes to files in a directory |
 //! | `firehose` | `FirehoseExporter`, which sends each record to a Firehose delivery stream |
 //! | `http` | `HttpExporter`, which sends each record to an HTTP endpoint |
+//! | `opensearch` | `OpenSearchExporter`, which indexes each record in Amazon `OpenSearch` Service |
 //! | `otel` | `OtelExporter`, which sends each record to an OTLP endpoint as a log record |
 //! | `redshift` | `RedshiftExporter`, which upserts one row per execution into a Redshift table |
 //! | `s3` | `S3Exporter`, which writes one object per execution to a bucket |
@@ -66,7 +67,7 @@ mod config;
 mod contain;
 mod exporter;
 mod exporters;
-#[cfg(any(feature = "http", feature = "otel"))]
+#[cfg(any(feature = "http", feature = "opensearch", feature = "otel"))]
 mod http;
 mod plugin;
 mod record;
@@ -94,6 +95,8 @@ pub use exporters::{FileExporter, FileExporterBuilder, FileMode};
 pub use exporters::{FirehoseExporter, FirehoseExporterBuilder};
 #[cfg(feature = "http")]
 pub use exporters::{HttpExporter, HttpExporterBuilder, HttpMethod};
+#[cfg(feature = "opensearch")]
+pub use exporters::{OpenSearchExporter, OpenSearchExporterBuilder};
 #[cfg(feature = "otel")]
 pub use exporters::{OtelExporter, OtelExporterBuilder, OtlpProtocol};
 #[cfg(feature = "redshift")]
