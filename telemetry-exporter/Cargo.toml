@@ -68,9 +68,11 @@ opensearch = [
     "dep:aws-credential-types",
     "dep:aws-sigv4",
 ]
-# Compiles the private HTTP sender in `src/http.rs`. It is not part of the
-# public API. An exporter that sends HTTP requests lists this feature, and no
-# other change enables the sender.
+# Enables the crates that the private HTTP sender in `src/http.rs` uses. It
+# is not part of the public API, and alone it compiles no exporter and no
+# sender. The feature of an exporter that sends HTTP requests lists this
+# feature. The gate on `mod http` in `src/lib.rs` lists that exporter's
+# feature.
 http-client = [
     "dep:aws-smithy-http-client",
     "dep:aws-smithy-runtime-api",

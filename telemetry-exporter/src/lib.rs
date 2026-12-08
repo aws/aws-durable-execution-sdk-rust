@@ -63,7 +63,7 @@ mod config;
 mod contain;
 mod exporter;
 mod exporters;
-#[cfg(feature = "http-client")]
+#[cfg(any(feature = "http", feature = "opensearch"))]
 mod http;
 mod plugin;
 mod record;

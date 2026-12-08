@@ -1,8 +1,9 @@
 //! Sends one HTTP request and returns the status and the response body.
 //!
 //! An exporter that sends HTTP requests uses [`HttpSender`]. The module is
-//! compiled when the `http-client` feature is on. Every feature that
-//! enables an HTTP exporter lists `http-client`.
+//! compiled when the feature of such an exporter is on. The gate is on
+//! `mod http` in `src/lib.rs`. The `http-client` feature enables the
+//! crates that this module uses.
 
 use std::error::Error;
 use std::sync::OnceLock;
@@ -130,6 +131,33 @@ impl HttpSender {
             status,
             body: String::from_utf8_lossy(&bytes).into_owned(),
         })
+    }
+}
+
+/// The text that `Debug` output has in place of a value that can hold a
+/// credential.
+pub(crate) const REDACTED: &str = "<redacted>";
+
+/// The `Debug` form of request headers: each name, with [`REDACTED`] in
+/// place of each value.
+///
+/// A header value can hold a credential, such as a bearer token. A log line
+/// that prints an exporter with `{:?}` would then hold the credential. So
+/// an exporter formats its headers through this type.
+///
+/// Only an exporter that takes headers from the caller uses this type. An
+/// unused type fails the lint. So the type is compiled only for the feature
+/// of such an exporter.
+#[cfg(feature = "http")]
+pub(crate) struct RedactedHeaders<'a>(pub(crate) &'a [(String, String)]);
+
+#[cfg(feature = "http")]
+impl std::fmt::Debug for RedactedHeaders<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_map()
+            .entries(self.0.iter().map(|(name, _)| (name, REDACTED)))
+            .finish()
     }
 }
 
