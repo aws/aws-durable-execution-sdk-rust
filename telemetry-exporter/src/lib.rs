@@ -46,6 +46,7 @@
 //! | `aurora` | `AuroraExporter`, which upserts one row per execution through the RDS Data API |
 //! | `cloudwatch-logs` | `CloudWatchLogsExporter`, which writes to a log group of your choice |
 //! | `dynamodb` | `DynamoDbExporter`, which writes each record as an item of a table |
+//! | `eventbridge` | `EventBridgeExporter`, which publishes each record as an event |
 //! | `firehose` | `FirehoseExporter`, which sends each record to a Firehose delivery stream |
 //! | `redshift` | `RedshiftExporter`, which upserts one row per execution into a Redshift table |
 //! | `s3` | `S3Exporter`, which writes one object per execution to a bucket |
@@ -80,6 +81,8 @@ pub use exporters::{CloudWatchLogsExporter, CloudWatchLogsExporterBuilder};
 pub use exporters::{DEFAULT_MAX_RECORD_SIZE_BYTES, LambdaLogExporter};
 #[cfg(feature = "dynamodb")]
 pub use exporters::{DynamoDbExporter, DynamoDbExporterBuilder};
+#[cfg(feature = "eventbridge")]
+pub use exporters::{EventBridgeExporter, EventBridgeExporterBuilder};
 #[cfg(feature = "firehose")]
 pub use exporters::{FirehoseExporter, FirehoseExporterBuilder};
 #[cfg(feature = "redshift")]
@@ -116,6 +119,11 @@ pub use aws_sdk_rdsdata::Client as RdsDataClient;
 // dependency on `aws-sdk-dynamodb`, and no second version of it.
 #[cfg(feature = "dynamodb")]
 pub use aws_sdk_dynamodb::Client as DynamoDbClient;
+
+// `EventBridgeExporterBuilder::client` takes this type. The re-export is
+// there for the same reason as `CloudWatchLogsClient`.
+#[cfg(feature = "eventbridge")]
+pub use aws_sdk_eventbridge::Client as EventBridgeClient;
 
 // `FirehoseExporterBuilder::client` takes this type, which another crate
 // defines. The re-export lets a caller name it without a direct dependency

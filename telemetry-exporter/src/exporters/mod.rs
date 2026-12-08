@@ -6,6 +6,7 @@ mod aurora;
     feature = "aurora",
     feature = "cloudwatch-logs",
     feature = "dynamodb",
+    feature = "eventbridge",
     feature = "firehose",
     feature = "redshift",
     feature = "s3",
@@ -16,6 +17,8 @@ mod call_error;
 mod cloudwatch_logs;
 #[cfg(feature = "dynamodb")]
 mod dynamodb;
+#[cfg(feature = "eventbridge")]
+mod eventbridge;
 #[cfg(feature = "firehose")]
 mod firehose;
 mod lambda_log;
@@ -32,6 +35,8 @@ pub use aurora::{AuroraEngine, AuroraExporter, AuroraExporterBuilder};
 pub use cloudwatch_logs::{CloudWatchLogsExporter, CloudWatchLogsExporterBuilder};
 #[cfg(feature = "dynamodb")]
 pub use dynamodb::{DynamoDbExporter, DynamoDbExporterBuilder};
+#[cfg(feature = "eventbridge")]
+pub use eventbridge::{EventBridgeExporter, EventBridgeExporterBuilder};
 #[cfg(feature = "firehose")]
 pub use firehose::{FirehoseExporter, FirehoseExporterBuilder};
 pub use lambda_log::LambdaLogExporter;
@@ -43,5 +48,5 @@ pub use s3::{S3Exporter, S3ExporterBuilder, S3Partitioning};
 pub use sqs::{SqsExporter, SqsExporterBuilder};
 
 /// The default record size limit of `LambdaLogExporter`,
-/// `CloudWatchLogsExporter` and `SqsExporter`.
+/// `CloudWatchLogsExporter`, `EventBridgeExporter` and `SqsExporter`.
 pub const DEFAULT_MAX_RECORD_SIZE_BYTES: usize = 256_000;
