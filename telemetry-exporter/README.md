@@ -328,8 +328,8 @@ builder's `operations_format` method changes that. `DynamoDbExporter`
 truncates a record larger than 400,000 bytes by default. `AuroraExporter`,
 `FirehoseExporter` and `RedshiftExporter` each truncate a record larger
 than 1,000,000 bytes by default. `S3Exporter` truncates a record larger
-than 5,000,000 bytes by default. `OpenSearchExporter` truncates a record
-larger than 10,000,000 bytes by default. `FileExporter` and `HttpExporter`
+than 5,000,000 bytes by default. `OpenSearchExporter` and `ElasticExporter`
+each truncate a record larger than 10,000,000 bytes by default. `FileExporter` and `HttpExporter`
 do not truncate unless you set `max_record_size_bytes`. Each other
 exporter truncates a record larger than 256,000 bytes by default.
 Truncation drops operation results first, then whole operations, then the
