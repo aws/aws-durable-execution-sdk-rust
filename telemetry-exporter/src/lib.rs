@@ -43,6 +43,7 @@
 //!
 //! | Feature | Enables |
 //! | --- | --- |
+//! | `aurora` | `AuroraExporter`, which upserts one row per execution through the RDS Data API |
 //! | `cloudwatch-logs` | `CloudWatchLogsExporter`, which writes to a log group of your choice |
 //! | `dynamodb` | `DynamoDbExporter`, which writes each record as an item of a table |
 //! | `firehose` | `FirehoseExporter`, which sends each record to a Firehose delivery stream |
@@ -72,6 +73,8 @@ pub use config::{
     ContentConfig, ContentSetting, EmitMode, OperationDetail, OperationOverride, Transform,
 };
 pub use exporter::{ExportFuture, TelemetryExporter};
+#[cfg(feature = "aurora")]
+pub use exporters::{AuroraEngine, AuroraExporter, AuroraExporterBuilder};
 #[cfg(feature = "cloudwatch-logs")]
 pub use exporters::{CloudWatchLogsExporter, CloudWatchLogsExporterBuilder};
 pub use exporters::{DEFAULT_MAX_RECORD_SIZE_BYTES, LambdaLogExporter};
@@ -102,6 +105,11 @@ pub use truncation::truncate_record;
 // `Client` types would not match.
 #[cfg(feature = "cloudwatch-logs")]
 pub use aws_sdk_cloudwatchlogs::Client as CloudWatchLogsClient;
+
+// `AuroraExporterBuilder::client` takes this type, which another crate
+// defines. The re-export has the same purpose as the one above.
+#[cfg(feature = "aurora")]
+pub use aws_sdk_rdsdata::Client as RdsDataClient;
 
 // `DynamoDbExporterBuilder::client` takes this type. The re-export is there
 // for the same reason as `CloudWatchLogsClient`: a caller needs no direct
