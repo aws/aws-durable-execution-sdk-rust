@@ -252,8 +252,8 @@ PUT _index_template/durable-execution-telemetry
 ```
 
 The template sets `"dynamic": false`. The listed fields are indexed. The other
-fields (`input`, `output`, `operations[].result`, `error.cause`,
-`operationsByName` and the `dropped*` counters) stay in `_source` and are not
+fields (`input`, `output`, `operations[].result`, `operationsByName` and the
+`dropped*` counters) stay in `_source` and are not
 indexed, so their type can vary. The template matches the index pattern
 `durable-execution-telemetry*`. If you set another `index_name`, change
 `index_patterns` to match it. With the template, `executionArn` is a `keyword`
