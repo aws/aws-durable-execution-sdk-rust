@@ -50,6 +50,7 @@ standard output. Lambda sends standard output to the function's log group.
 | `CloudWatchLogsExporter` | `cloudwatch-logs` | An existing log group you choose, one stream per UTC day | `logs:CreateLogStream`, `logs:PutLogEvents` |
 | `DynamoDbExporter` | `dynamodb` | A `DynamoDB` table you choose, one item per record | `dynamodb:PutItem` |
 | `EventBridgeExporter` | `eventbridge` | An event bus you choose, one event per record | `events:PutEvents` |
+| `FileExporter` | `file` | Files in a directory: one NDJSON file per UTC day, or one JSON file per execution | None. The function needs write access to the directory. |
 | `FirehoseExporter` | `firehose` | A Firehose delivery stream you choose, one newline-terminated JSON record per call | `firehose:PutRecord` |
 | `RedshiftExporter` | `redshift` | A Redshift table you choose, one row per execution | `redshift-data:ExecuteStatement`, plus `redshift-serverless:GetCredentials` (Serverless) or `redshift:GetClusterCredentialsWithIAM` (provisioned cluster) |
 | `S3Exporter` | `s3` | A bucket you choose, one object per execution | `s3:PutObject` |
@@ -64,11 +65,12 @@ as the same character. Its size limit applies to the body with those
 escapes.
 
 No cargo feature is on by default. An exporter that needs a service client
-is behind its own feature, so a build compiles only the clients of the
-exporters it enables. To use an exporter, enable its feature:
+or an extra part of `tokio` is behind its own feature, so a build compiles
+only the dependencies of the exporters it enables. To use an exporter,
+enable its feature:
 
 ```toml
-aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["aurora", "cloudwatch-logs", "dynamodb", "eventbridge", "firehose", "redshift", "s3", "sqs"] }
+aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["aurora", "cloudwatch-logs", "dynamodb", "eventbridge", "file", "firehose", "redshift", "s3", "sqs"] }
 ```
 
 `DynamoDbExporter` writes each record as one item. The item has the
@@ -79,6 +81,33 @@ history of an execution. Call `without_sort_key` to write no sort key. The
 table then has only the partition key, and each record replaces the
 previous record of the same execution. `partition_key` and `sort_key`
 rename the attributes.
+
+`FileExporter` writes to a directory, for example an EFS mount or `/tmp`.
+In the default `FileMode::Ndjson` mode, it appends each record as one line
+to `{directory}/{YYYY-MM-DD}.ndjson`. The date is the first 10 characters of
+the record's `emittedAt`. In `FileMode::Json` mode, it writes each
+execution to `{directory}/{name}.json` as JSON indented by 2 spaces, and
+each later record of that execution replaces the file. The name is the
+execution name, or the execution ARN when there is no name. Each character
+outside `a-z`, `A-Z`, `0-9`, `.`, `_` and `-` becomes `_`. The exporter
+creates the directory and its parents before the first write.
+
+```rust,no_run
+# #[cfg(feature = "file")]
+# {
+use aws_durable_execution_sdk_telemetry_exporter::{
+    DurableExecutionTelemetry, FileExporter, FileMode,
+};
+
+let telemetry = DurableExecutionTelemetry::builder()
+    .exporter(
+        FileExporter::builder("/mnt/efs/telemetry")
+            .mode(FileMode::Json)
+            .build(),
+    )
+    .build();
+# }
+```
 
 `RedshiftExporter` runs one `MERGE` statement per record with the Redshift
 Data API. The statement matches rows on `execution_arn`, so the table holds
@@ -95,12 +124,14 @@ when Redshift accepts the statement.
 the `operationsByName` form of the record. `S3Exporter` and
 `RedshiftExporter` write the `operations` array. `AuroraExporter` stores
 the `operations` array in the `record_json` column. `SqsExporter`,
-`FirehoseExporter` and `EventBridgeExporter` write the `operations` array
-by default, and each builder's `operations_format` method changes that.
-`DynamoDbExporter` truncates a record larger than 400,000 bytes by default.
-`AuroraExporter`, `FirehoseExporter` and `RedshiftExporter` each truncate
-a record larger than 1,000,000 bytes by default. `S3Exporter` truncates a
-record larger than 5,000,000 bytes by default. Each other exporter
+`FirehoseExporter`, `EventBridgeExporter` and `FileExporter` write the
+`operations` array by default, and each builder's `operations_format`
+method changes that. `DynamoDbExporter` truncates a record larger than
+400,000 bytes by default. `AuroraExporter`, `FirehoseExporter` and
+`RedshiftExporter` each truncate a record larger than 1,000,000 bytes by
+default. `S3Exporter` truncates a record larger than 5,000,000 bytes by
+default. `FileExporter` does not truncate unless you set
+`max_record_size_bytes`. Each other exporter
 truncates a record larger than 256,000 bytes by default. Truncation drops
 operation results first, then whole operations, then the input, then the
 output. A truncated record carries `truncated: true` and the counts of
