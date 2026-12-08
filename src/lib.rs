@@ -167,7 +167,7 @@ pub use self::operation::{InvocationStatus, OperationKind, OperationStatus};
 pub use self::operation_sub_type::{InvalidOperationSubType, OperationSubType};
 pub use self::options::{Options, OptionsBuilder, OptionsValidationError};
 pub use self::serdes::{JsonSerdes, PassthroughSerdes, PayloadSerializer, Serdes};
-pub use self::step::StepSemantics;
+pub use self::step::{StepPauseInfo, StepSemantics};
 
 // Re-export rule: every foreign type in the public surface is re-exported.
 pub use aws_config::SdkConfig;
@@ -472,6 +472,19 @@ impl RetryDecision {
 /// ([`StepBuilder::retry_strategy`], [`WaitForCallbackBuilder::submitter_retry`])
 /// take a generic closure and box it here.
 pub(crate) type RetryStrategy = Box<dyn Fn(&StepError, u32) -> RetryDecision + Send + Sync>;
+
+/// A boxed `on_pause` hook of a step: it receives the
+/// [`StepPauseInfo`] of an accepted pause.
+///
+/// Crate-internal: the public setters
+/// ([`StepBuilder::on_pause`](crate::builders::StepBuilder::on_pause),
+/// [`WaitForCallbackBuilder::submitter_on_pause`](crate::builders::WaitForCallbackBuilder::submitter_on_pause))
+/// take a generic async closure and box it here.
+pub(crate) type OnPauseHook = Box<
+    dyn Fn(StepPauseInfo) -> std::pin::Pin<Box<dyn Future<Output = Result<(), BoxError>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// Starts the durable function runtime with the given handler.
 ///
