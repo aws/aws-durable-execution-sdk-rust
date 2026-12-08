@@ -64,6 +64,7 @@ pub struct StepBuilder<O, F, Fut, S = JsonSerdes> {
     serdes: S,
     semantics: crate::step::StepSemantics,
     sub_type: Option<OperationSubType>,
+    on_pause: Option<crate::OnPauseHook>,
     closure: F,
     _marker: PhantomData<fn() -> (O, Fut)>,
 }
@@ -94,6 +95,7 @@ where
             serdes: JsonSerdes,
             semantics,
             sub_type: None,
+            on_pause: None,
             closure,
             _marker: PhantomData,
         }
@@ -209,6 +211,7 @@ where
             serdes,
             semantics: self.semantics,
             sub_type: self.sub_type,
+            on_pause: self.on_pause,
             closure: self.closure,
             _marker: PhantomData,
         }
@@ -293,6 +296,86 @@ where
     /// ```
     pub fn sub_type(mut self, sub_type: OperationSubType) -> Self {
         self.sub_type = Some(sub_type);
+        self
+    }
+
+    /// Sets a hook that runs after this step paused the execution.
+    /// Experimental: this method may change or be removed in a future
+    /// release.
+    ///
+    /// A step pauses the execution when its retry decision has
+    /// [`pause`](crate::RetryDecision::Retry::pause) set. After the pause,
+    /// the invocation ends, so no later operation and no code after the
+    /// step runs until the execution is resumed. The hook is the place to
+    /// act on the pause, for example to send the execution ARN to an
+    /// Amazon SQS queue that a consumer reads to call the Lambda
+    /// `ResumeDurableExecution` API later.
+    ///
+    /// - The hook runs only after the `PauseDurableExecution` call
+    ///   succeeded, and before the invocation ends. The step awaits it, and
+    ///   the invocation does not suspend for lack of other work while it
+    ///   runs.
+    /// - Steps in other `map` or `parallel` branches keep running after the
+    ///   pause. The service answers the next checkpoint of the invocation
+    ///   without a checkpoint token, and the invocation then ends at once.
+    ///   When that happens while the hook runs, the hook stops before it
+    ///   finishes.
+    /// - The hook does not run when the decision does not ask to pause,
+    ///   when the decision is [`Stop`](crate::RetryDecision::Stop), when the
+    ///   pause call fails, or when the transport cannot pause.
+    /// - When the hook returns `Err`, the SDK logs a warning and the
+    ///   execution stays paused. The error does not fail the step or the
+    ///   execution. A panic in the hook ends the invocation, as a panic in
+    ///   the step body does, and the execution stays paused.
+    /// - The SDK does not checkpoint the hook, and the hook does not run on
+    ///   replay. It runs at most once per pause. If the invocation crashes,
+    ///   times out or ends as above while the hook runs, the hook's work can
+    ///   be lost. Use the Amazon `EventBridge`
+    ///   `Durable Execution Status Change` event with status `PAUSED` as a
+    ///   backup signal.
+    /// - The hook's time counts toward the function timeout.
+    /// - The execution role needs permission for what the hook calls, for
+    ///   example `sqs:SendMessage`.
+    /// - Do not call durable operations in the hook.
+    ///
+    /// A second call replaces the first.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use aws_durable_execution_sdk as durable;
+    /// use aws_durable_execution_sdk::builders::RetryStrategyConfig;
+    /// use std::time::Duration;
+    ///
+    /// async fn handler(
+    ///     _event: serde_json::Value,
+    ///     ctx: durable::DurableContext,
+    /// ) -> Result<String, durable::BoxError> {
+    ///     let result = ctx
+    ///         .step(|_| async { Ok("done".to_owned()) })
+    ///         .name("call-partner")
+    ///         .retry_strategy_config(
+    ///             RetryStrategyConfig::builder()
+    ///                 .max_attempts(20)
+    ///                 .initial_delay(Duration::from_secs(60))
+    ///                 .pause_every(5)
+    ///                 .build(),
+    ///         )
+    ///         .on_pause(|info| async move {
+    ///             // Send `info.durable_execution_arn()` to a queue here.
+    ///             tracing::info!(arn = info.durable_execution_arn(), "paused");
+    ///             Ok(())
+    ///         })
+    ///         .await?;
+    ///     Ok(result)
+    /// }
+    /// ```
+    pub fn on_pause<H, HFut>(mut self, hook: H) -> Self
+    where
+        H: Fn(crate::StepPauseInfo) -> HFut + Send + Sync + 'static,
+        HFut: Future<Output = Result<(), BoxError>> + Send + 'static,
+    {
+        self.on_pause = Some(Box::new(move |info| Box::pin(hook(info))));
         self
     }
 }
@@ -419,6 +502,7 @@ where
             semantics: self.semantics,
             sub_type: self.sub_type.unwrap_or(OperationSubType::STEP),
             plugin_name: None,
+            on_pause: self.on_pause,
             closure: self.closure,
             _marker: PhantomData,
         })

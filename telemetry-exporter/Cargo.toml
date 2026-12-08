@@ -3,7 +3,8 @@
 # examples/. The root workspace's direct-dependency allowlist
 # (scripts/check-direct-deps.sh) covers every root member, and this crate's
 # exporter features depend on AWS service clients
-# (aws-sdk-cloudwatchlogs, aws-sdk-dynamodb, aws-sdk-firehose, aws-sdk-s3,
+# (aws-sdk-cloudwatchlogs, aws-sdk-dynamodb, aws-sdk-eventbridge,
+# aws-sdk-firehose, aws-sdk-rdsdata, aws-sdk-redshiftdata, aws-sdk-s3,
 # aws-sdk-sqs), aws-sigv4 and the aws-smithy HTTP crates, which are not on
 # that list. A separate workspace keeps the SDK's dependency graph unchanged.
 members = ["."]
@@ -47,14 +48,21 @@ unsafe_code = "forbid"
 [lints]
 workspace = true
 
-# An exporter that needs a service client is behind its own feature, and no
-# feature is on by default. So a build compiles a service client only for
-# an exporter that the build enables.
+# An exporter that needs a service client or an extra tokio feature is
+# behind its own feature, and no feature is on by default. So a build
+# compiles only the dependencies of the exporters that it enables.
 [features]
+# Enables `AuroraExporter`.
+aurora = ["dep:aws-config", "dep:aws-sdk-rdsdata", "dep:aws-smithy-types"]
 # Enables `CloudWatchLogsExporter`.
 cloudwatch-logs = ["dep:aws-config", "dep:aws-sdk-cloudwatchlogs", "dep:aws-smithy-types"]
 # Enables `DynamoDbExporter`.
 dynamodb = ["dep:aws-config", "dep:aws-sdk-dynamodb", "dep:aws-smithy-types"]
+# Enables `EventBridgeExporter`.
+eventbridge = ["dep:aws-config", "dep:aws-sdk-eventbridge", "dep:aws-smithy-types"]
+# Enables `FileExporter`. It uses the async file system calls and the
+# async write methods of tokio.
+file = ["tokio/fs", "tokio/io-util"]
 # Enables `FirehoseExporter`.
 firehose = ["dep:aws-config", "dep:aws-sdk-firehose", "dep:aws-smithy-types"]
 # Enables `HttpExporter`.
@@ -77,6 +85,8 @@ http-client = [
     "dep:aws-smithy-types",
     "tokio/time",
 ]
+# Enables `RedshiftExporter`.
+redshift = ["dep:aws-config", "dep:aws-sdk-redshiftdata", "dep:aws-smithy-types"]
 # Enables `S3Exporter`.
 s3 = ["dep:aws-config", "dep:aws-sdk-s3", "dep:aws-smithy-types"]
 # Enables `SqsExporter`.
@@ -105,7 +115,22 @@ aws-sdk-dynamodb = { version = "1", optional = true, default-features = false, f
     "default-https-client",
     "rt-tokio",
 ] }
+aws-sdk-eventbridge = { version = "1", optional = true, default-features = false, features = [
+    "behavior-version-latest",
+    "default-https-client",
+    "rt-tokio",
+] }
 aws-sdk-firehose = { version = "1", optional = true, default-features = false, features = [
+    "behavior-version-latest",
+    "default-https-client",
+    "rt-tokio",
+] }
+aws-sdk-rdsdata = { version = "1", optional = true, default-features = false, features = [
+    "behavior-version-latest",
+    "default-https-client",
+    "rt-tokio",
+] }
+aws-sdk-redshiftdata = { version = "1", optional = true, default-features = false, features = [
     "behavior-version-latest",
     "default-https-client",
     "rt-tokio",
@@ -153,8 +178,20 @@ aws-sdk-cloudwatchlogs = { version = "1", default-features = false, features = [
 aws-sdk-dynamodb = { version = "1", default-features = false, features = [
     "test-util",
 ] }
+# The EventBridge exporter tests mock the service client the same way.
+aws-sdk-eventbridge = { version = "1", default-features = false, features = [
+    "test-util",
+] }
 # The Firehose exporter tests mock the service client the same way.
 aws-sdk-firehose = { version = "1", default-features = false, features = [
+    "test-util",
+] }
+# The Aurora exporter tests mock the Data API client the same way.
+aws-sdk-rdsdata = { version = "1", default-features = false, features = [
+    "test-util",
+] }
+# The Redshift exporter tests mock the Data API client the same way.
+aws-sdk-redshiftdata = { version = "1", default-features = false, features = [
     "test-util",
 ] }
 # The S3 exporter tests mock the service client the same way.
