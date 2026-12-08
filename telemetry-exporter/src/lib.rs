@@ -49,6 +49,7 @@
 //! | `eventbridge` | `EventBridgeExporter`, which publishes each record as an event |
 //! | `file` | `FileExporter`, which writes to files in a directory |
 //! | `firehose` | `FirehoseExporter`, which sends each record to a Firehose delivery stream |
+//! | `http` | `HttpExporter`, which sends each record to an HTTP endpoint |
 //! | `redshift` | `RedshiftExporter`, which upserts one row per execution into a Redshift table |
 //! | `s3` | `S3Exporter`, which writes one object per execution to a bucket |
 //! | `sqs` | `SqsExporter`, which sends each record to an SQS queue |
@@ -64,6 +65,8 @@ mod config;
 mod contain;
 mod exporter;
 mod exporters;
+#[cfg(feature = "http")]
+mod http;
 mod plugin;
 mod record;
 mod render;
@@ -88,6 +91,8 @@ pub use exporters::{EventBridgeExporter, EventBridgeExporterBuilder};
 pub use exporters::{FileExporter, FileExporterBuilder, FileMode};
 #[cfg(feature = "firehose")]
 pub use exporters::{FirehoseExporter, FirehoseExporterBuilder};
+#[cfg(feature = "http")]
+pub use exporters::{HttpExporter, HttpExporterBuilder, HttpMethod};
 #[cfg(feature = "redshift")]
 pub use exporters::{RedshiftExporter, RedshiftExporterBuilder};
 #[cfg(feature = "s3")]
