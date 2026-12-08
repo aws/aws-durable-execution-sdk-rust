@@ -5,8 +5,8 @@
 # exporter features depend on AWS service clients
 # (aws-sdk-cloudwatchlogs, aws-sdk-dynamodb, aws-sdk-eventbridge,
 # aws-sdk-firehose, aws-sdk-rdsdata, aws-sdk-redshiftdata, aws-sdk-s3,
-# aws-sdk-sqs) and the aws-smithy HTTP crates, which are not on that list. A
-# separate workspace keeps the SDK's dependency graph unchanged.
+# aws-sdk-sqs), aws-sigv4 and the aws-smithy HTTP crates, which are not on
+# that list. A separate workspace keeps the SDK's dependency graph unchanged.
 members = ["."]
 resolver = "2"
 
@@ -67,6 +67,13 @@ file = ["tokio/fs", "tokio/io-util"]
 firehose = ["dep:aws-config", "dep:aws-sdk-firehose", "dep:aws-smithy-types"]
 # Enables `HttpExporter`.
 http = ["http-client"]
+# Enables `OpenSearchExporter`.
+opensearch = [
+    "http-client",
+    "dep:aws-config",
+    "dep:aws-credential-types",
+    "dep:aws-sigv4",
+]
 # Enables the crates that the private HTTP sender in `src/http.rs` uses. It
 # is not part of the public API, and alone it compiles no exporter and no
 # sender. The feature of an exporter that sends HTTP requests lists this
@@ -92,6 +99,11 @@ aws-durable-execution-sdk = { path = ".." }
 aws-config = { version = "1", optional = true, default-features = false, features = [
     "default-https-client",
     "rt-tokio",
+] }
+aws-credential-types = { version = "1", optional = true }
+# `sign-http` is the only feature of the signer that the exporter uses.
+aws-sigv4 = { version = "1", optional = true, default-features = false, features = [
+    "sign-http",
 ] }
 aws-sdk-cloudwatchlogs = { version = "1", optional = true, default-features = false, features = [
     "behavior-version-latest",

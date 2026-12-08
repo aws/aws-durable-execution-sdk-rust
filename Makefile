@@ -98,9 +98,9 @@ summary-order-consumer-test:
 # The telemetry exporter is a separate workspace because it depends on
 # AWS service clients (aws-sdk-cloudwatchlogs, aws-sdk-dynamodb,
 # aws-sdk-eventbridge, aws-sdk-firehose, aws-sdk-rdsdata,
-# aws-sdk-redshiftdata, aws-sdk-s3, aws-sdk-sqs) and the aws-smithy HTTP
-# crates, which the SDK's dependency allowlist does not include. So its
-# tests and doc build run here, not in check-sdk.
+# aws-sdk-redshiftdata, aws-sdk-s3, aws-sdk-sqs), aws-sigv4 and the
+# aws-smithy HTTP crates, which the SDK's dependency allowlist does not
+# include. So its tests and doc build run here, not in check-sdk.
 workspace-telemetry-exporter: telemetry-exporter-test
 #
 # Each exporter that needs a service client is behind a feature, and no
@@ -113,7 +113,7 @@ workspace-telemetry-exporter: telemetry-exporter-test
 # feature compiles. A user who enables one feature gets a build that
 # fails. So the lint also runs once for each feature alone. Add each new
 # feature to this list.
-TELEMETRY_EXPORTER_FEATURES := aurora cloudwatch-logs dynamodb eventbridge file firehose http http-client redshift s3 sqs
+TELEMETRY_EXPORTER_FEATURES := aurora cloudwatch-logs dynamodb eventbridge file firehose http http-client opensearch redshift s3 sqs
 telemetry-exporter-test:
 	cd telemetry-exporter && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 	cd telemetry-exporter && for feature in $(TELEMETRY_EXPORTER_FEATURES); do \

@@ -53,6 +53,7 @@ standard output. Lambda sends standard output to the function's log group.
 | `FileExporter` | `file` | Files in a directory: one NDJSON file per UTC day, or one JSON file per execution | None. The function needs write access to the directory. |
 | `FirehoseExporter` | `firehose` | A Firehose delivery stream you choose, one newline-terminated JSON record per call | `firehose:PutRecord` |
 | `HttpExporter` | `http` | An HTTP or HTTPS endpoint, one `POST` or `PUT` per record | None |
+| `OpenSearchExporter` | `opensearch` | An Amazon OpenSearch Service index, one document per execution | `es:ESHttpPut` on the index (with the default `SigV4` authentication) |
 | `RedshiftExporter` | `redshift` | A Redshift table you choose, one row per execution | `redshift-data:ExecuteStatement`, plus `redshift-serverless:GetCredentials` (Serverless) or `redshift:GetClusterCredentialsWithIAM` (provisioned cluster) |
 | `S3Exporter` | `s3` | A bucket you choose, one object per execution | `s3:PutObject` |
 | `SqsExporter` | `sqs` | An SQS queue you choose, one message per record | `sqs:SendMessage` |
@@ -71,7 +72,7 @@ only the dependencies of the exporters it enables. To use an exporter,
 enable its feature:
 
 ```toml
-aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["aurora", "cloudwatch-logs", "dynamodb", "eventbridge", "file", "firehose", "http", "redshift", "s3", "sqs"] }
+aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["aurora", "cloudwatch-logs", "dynamodb", "eventbridge", "file", "firehose", "http", "opensearch", "redshift", "s3", "sqs"] }
 ```
 
 `DynamoDbExporter` writes each record as one item. The item has the
@@ -125,6 +126,23 @@ The endpoint must answer with a status from 200 to 299. Any other status is
 an export error that names the status. The exporter follows no redirects and
 does not retry.
 
+`OpenSearchExporter` sends `PUT {endpoint}/{index}/_doc/{execution ARN}`
+with the `operations` array form of the record as the body. The ARN is
+percent-encoded. A later record of the same execution replaces the document.
+It has these builder methods:
+
+| Builder method | Default | Effect |
+| --- | --- | --- |
+| `index_name` | `durable-execution-telemetry` | The index to write to. |
+| `region` | The default region chain | The region of the `SigV4` signature. |
+| `basic_auth` | `SigV4` with the default credential chain and service name `es` | Sends HTTP basic authentication instead. |
+| `timeout_ms` | `10000` | Fails a request that does not finish in this time. |
+| `max_record_size_bytes` | `10000000` | Truncates a larger record before sending. |
+
+The exporter does not create the index. Any status outside 200 to 299 is an
+export error that names the status and includes the first 500 characters of
+the response body.
+
 `RedshiftExporter` runs one `MERGE` statement per record with the Redshift
 Data API. The statement matches rows on `execution_arn`, so the table holds
 one row per execution. The exporter does not create the table. Create it
@@ -137,21 +155,22 @@ exporter does not wait for the statement to finish. So an export succeeds
 when Redshift accepts the statement.
 
 `LambdaLogExporter`, `CloudWatchLogsExporter` and `DynamoDbExporter` write
-the `operationsByName` form of the record. `S3Exporter` and
-`RedshiftExporter` write the `operations` array. `AuroraExporter` stores
-the `operations` array in the `record_json` column. `SqsExporter`,
-`FirehoseExporter`, `EventBridgeExporter`, `FileExporter` and
-`HttpExporter` write the `operations` array by default, and each builder's
-`operations_format` method changes that. `DynamoDbExporter` truncates a
-record larger than 400,000 bytes by default. `AuroraExporter`,
+the `operationsByName` form of the record. `S3Exporter`,
+`OpenSearchExporter` and `RedshiftExporter` write the `operations` array.
+`AuroraExporter` stores the `operations` array in the `record_json` column.
+`SqsExporter`, `FirehoseExporter`, `EventBridgeExporter`, `FileExporter`
+and `HttpExporter` write the `operations` array by default, and each
+builder's `operations_format` method changes that. `DynamoDbExporter`
+truncates a record larger than 400,000 bytes by default. `AuroraExporter`,
 `FirehoseExporter` and `RedshiftExporter` each truncate a record larger
 than 1,000,000 bytes by default. `S3Exporter` truncates a record larger
-than 5,000,000 bytes by default. `FileExporter` and `HttpExporter` do not
-truncate unless you set `max_record_size_bytes`. Each other exporter
-truncates a record larger than 256,000 bytes by default. Truncation drops
-operation results first, then whole operations, then the input, then the
-output. A truncated record carries `truncated: true` and the counts of
-what it dropped.
+than 5,000,000 bytes by default. `OpenSearchExporter` truncates a record
+larger than 10,000,000 bytes by default. `FileExporter` and `HttpExporter`
+do not truncate unless you set `max_record_size_bytes`. Each other
+exporter truncates a record larger than 256,000 bytes by default.
+Truncation drops operation results first, then whole operations, then the
+input, then the output. A truncated record carries `truncated: true` and
+the counts of what it dropped.
 
 Each size check serializes the whole record. So truncation does not check
 the size after every drop. Each phase binary searches the number of
@@ -221,8 +240,8 @@ The crate is its own cargo workspace. The SDK's dependency allowlist does
 not include the AWS service clients the exporters use
 (`aws-sdk-cloudwatchlogs`, `aws-sdk-dynamodb`, `aws-sdk-eventbridge`,
 `aws-sdk-firehose`, `aws-sdk-rdsdata`, `aws-sdk-redshiftdata`,
-`aws-sdk-s3`, `aws-sdk-sqs`) or the `aws-smithy` HTTP crates, so the crate
-is not a member of the root workspace.
+`aws-sdk-s3`, `aws-sdk-sqs`), `aws-sigv4` or the `aws-smithy` HTTP crates,
+so the crate is not a member of the root workspace.
 `make workspaces WORKSPACES=telemetry-exporter` checks the formatting,
 builds, lints, runs the tests and builds the docs. It lints,
 tests and builds the docs twice: with no feature and with every feature.
