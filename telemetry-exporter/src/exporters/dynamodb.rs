@@ -339,8 +339,9 @@ impl DynamoDbExporterBuilder {
     /// let config = SdkConfig::builder().build();
     /// let exporter = DynamoDbExporter::builder("my-telemetry-table")
     ///     .client(DynamoDbClient::new(&config))
-    ///     .build();
+    ///     .build()?;
     /// # drop(exporter);
+    /// # Ok::<(), aws_durable_execution_sdk::BoxError>(())
     /// ```
     pub fn client(mut self, client: crate::DynamoDbClient) -> Self {
         self.client = Some(client);
@@ -348,15 +349,20 @@ impl DynamoDbExporterBuilder {
     }
 
     /// Builds the exporter.
-    pub fn build(self) -> DynamoDbExporter {
-        DynamoDbExporter {
+    ///
+    /// # Errors
+    ///
+    /// This version returns no error. The return type is a `Result` so
+    /// that a later version can check the configuration here.
+    pub fn build(self) -> Result<DynamoDbExporter, BoxError> {
+        Ok(DynamoDbExporter {
             table_name: self.table_name,
             partition_key: self.partition_key,
             sort_key: self.sort_key,
             region: self.region,
             max_record_size_bytes: self.max_record_size_bytes,
             client: tokio::sync::OnceCell::new_with(self.client),
-        }
+        })
     }
 }
 
@@ -375,6 +381,7 @@ impl TelemetryExporter for DynamoDbExporter {
 }
 
 #[cfg(test)]
+#[expect(clippy::expect_used, reason = "a test fails by panicking")]
 mod tests {
     use super::*;
     use crate::render::tests::{op, record};
@@ -384,7 +391,7 @@ mod tests {
     use serde_json::json;
 
     fn default_exporter() -> DynamoDbExporter {
-        DynamoDbExporter::builder("table").build()
+        DynamoDbExporter::builder("table").build().expect("built")
     }
 
     fn text(value: &str) -> AttributeValue {
@@ -396,7 +403,8 @@ mod tests {
         let exporter = DynamoDbExporter::builder("t")
             .region("us-west-2")
             .max_record_size_bytes(10)
-            .build();
+            .build()
+            .expect("built");
         assert_eq!(exporter.max_record_size_bytes(), Some(10));
         assert_eq!(exporter.operations_format(), OperationsFormat::ByName);
         assert_eq!(exporter.region.as_deref(), Some("us-west-2"));
@@ -432,6 +440,7 @@ mod tests {
             .partition_key("arn")
             .sort_key("at")
             .build()
+            .expect("built")
             .item(&r)
             .ok()
             .unwrap_or_default();
@@ -447,6 +456,7 @@ mod tests {
         let item = DynamoDbExporter::builder("t")
             .without_sort_key()
             .build()
+            .expect("built")
             .item(&r)
             .ok()
             .unwrap_or_default();
@@ -461,6 +471,7 @@ mod tests {
             .partition_key("status")
             .sort_key("functionName")
             .build()
+            .expect("built")
             .item(&r)
             .ok()
             .unwrap_or_default();
@@ -802,7 +813,10 @@ mod tests {
             })
             .then_output(|| PutItemOutput::builder().build());
         let client = mock_client!(aws_sdk_dynamodb, RuleMode::MatchAny, [&put]);
-        let exporter = DynamoDbExporter::builder("table").client(client).build();
+        let exporter = DynamoDbExporter::builder("table")
+            .client(client)
+            .build()
+            .expect("built");
 
         let r = record(vec![op("a", "SUCCEEDED")]);
         assert!(exporter.export(&r).await.is_ok());
@@ -815,7 +829,10 @@ mod tests {
             PutItemError::ResourceNotFoundException(ResourceNotFoundException::builder().build())
         });
         let client = mock_client!(aws_sdk_dynamodb, RuleMode::MatchAny, [&put]);
-        let exporter = DynamoDbExporter::builder("table").client(client).build();
+        let exporter = DynamoDbExporter::builder("table")
+            .client(client)
+            .build()
+            .expect("built");
 
         let error = exporter
             .export(&record(Vec::new()))
@@ -832,7 +849,8 @@ mod tests {
     async fn builds_a_client_from_the_default_chain() {
         let exporter = DynamoDbExporter::builder("table")
             .region("eu-west-1")
-            .build();
+            .build()
+            .expect("built");
         let client = exporter.client().await;
         assert_eq!(
             client.config().region().map(ToString::to_string).as_deref(),
