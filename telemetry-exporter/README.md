@@ -1,9 +1,9 @@
 # Durable Execution Telemetry for the Rust SDK
 
 `aws-durable-execution-sdk-telemetry-exporter` is a plugin for the
-[AWS Lambda Durable Functions Rust SDK](../README.md). It builds one
-telemetry record per durable execution and sends the record to one or more
-exporters.
+[AWS Lambda Durable Functions Rust SDK](https://github.com/aws/aws-durable-execution-sdk-rust).
+It builds one telemetry record per durable execution and sends the record
+to one or more exporters.
 
 A record is a complete snapshot of one execution. It holds the execution's
 identity, status, start and end times, input, output, error, and
@@ -11,7 +11,13 @@ operations. The schema is the one the JavaScript, Python and Java telemetry
 exporters write: `recordType` `DurableExecutionTelemetry`, `schemaVersion`
 `1.0`.
 
-The crate is not published to crates.io yet. Depend on it by path or by git.
+Add the crate and the SDK to `Cargo.toml`:
+
+```toml
+[dependencies]
+aws-durable-execution-sdk = "1.1"
+aws-durable-execution-sdk-telemetry-exporter = "1"
+```
 
 ## Usage
 
@@ -70,7 +76,7 @@ only the dependencies of the exporters it enables. To use an exporter,
 enable its feature:
 
 ```toml
-aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["aurora", "cloudwatch-logs", "dynamodb", "eventbridge", "file", "firehose", "redshift", "s3", "sqs"] }
+aws-durable-execution-sdk-telemetry-exporter = { version = "1", features = ["aurora", "cloudwatch-logs", "dynamodb", "eventbridge", "file", "firehose", "redshift", "s3", "sqs"] }
 ```
 
 `DynamoDbExporter` writes each record as one item. The item has the

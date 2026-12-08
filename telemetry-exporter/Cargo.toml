@@ -12,7 +12,7 @@ resolver = "2"
 
 [package]
 name = "aws-durable-execution-sdk-telemetry-exporter"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.94.1"
 license = "Apache-2.0"
@@ -20,10 +20,14 @@ description = "Durable Execution Telemetry plugin for the AWS Lambda Durable Fun
 repository = "https://github.com/aws/aws-durable-execution-sdk-rust"
 readme = "README.md"
 keywords = ["aws", "lambda", "durable-execution", "telemetry"]
-publish = false
 
 [lib]
 name = "aws_durable_execution_sdk_telemetry_exporter"
+
+# No feature is on by default, so docs.rs documents every feature. Each
+# exporter then appears there.
+[package.metadata.docs.rs]
+all-features = true
 
 # The same lint policy as the SDK's root workspace.
 [workspace.lints.clippy]
@@ -73,7 +77,7 @@ s3 = ["dep:aws-config", "dep:aws-sdk-s3", "dep:aws-smithy-types"]
 sqs = ["dep:aws-config", "dep:aws-sdk-sqs", "dep:sha2", "dep:aws-smithy-types"]
 
 [dependencies]
-aws-durable-execution-sdk = { path = ".." }
+aws-durable-execution-sdk = { path = "..", version = "1.1" }
 # The same trim as the SDK's own AWS crates: no legacy hyper-0.14 /
 # rustls-0.21 chain. See the root Cargo.toml.
 aws-config = { version = "1", optional = true, default-features = false, features = [
