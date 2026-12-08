@@ -47,6 +47,7 @@
 //! | `cloudwatch-logs` | `CloudWatchLogsExporter`, which writes to a log group of your choice |
 //! | `dynamodb` | `DynamoDbExporter`, which writes each record as an item of a table |
 //! | `firehose` | `FirehoseExporter`, which sends each record to a Firehose delivery stream |
+//! | `redshift` | `RedshiftExporter`, which upserts one row per execution into a Redshift table |
 //! | `s3` | `S3Exporter`, which writes one object per execution to a bucket |
 //! | `sqs` | `SqsExporter`, which sends each record to an SQS queue |
 
@@ -81,6 +82,8 @@ pub use exporters::{DEFAULT_MAX_RECORD_SIZE_BYTES, LambdaLogExporter};
 pub use exporters::{DynamoDbExporter, DynamoDbExporterBuilder};
 #[cfg(feature = "firehose")]
 pub use exporters::{FirehoseExporter, FirehoseExporterBuilder};
+#[cfg(feature = "redshift")]
+pub use exporters::{RedshiftExporter, RedshiftExporterBuilder};
 #[cfg(feature = "s3")]
 pub use exporters::{S3Exporter, S3ExporterBuilder, S3Partitioning};
 #[cfg(feature = "sqs")]
@@ -119,6 +122,14 @@ pub use aws_sdk_dynamodb::Client as DynamoDbClient;
 // on `aws-sdk-firehose`, for the same reason as `CloudWatchLogsClient`.
 #[cfg(feature = "firehose")]
 pub use aws_sdk_firehose::Client as FirehoseClient;
+
+// `RedshiftExporterBuilder::client` takes this type, which another crate
+// defines. Without the re-export, a caller would need a direct dependency on
+// `aws-sdk-redshiftdata` to name it. The caller's version of that crate could
+// then differ from this crate's version. The two `Client` types would not
+// match.
+#[cfg(feature = "redshift")]
+pub use aws_sdk_redshiftdata::Client as RedshiftDataClient;
 
 // `S3ExporterBuilder::client` takes this type, which another crate defines.
 // Without the re-export, a caller would need a direct dependency on

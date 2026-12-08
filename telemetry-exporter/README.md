@@ -50,6 +50,7 @@ standard output. Lambda sends standard output to the function's log group.
 | `CloudWatchLogsExporter` | `cloudwatch-logs` | An existing log group you choose, one stream per UTC day | `logs:CreateLogStream`, `logs:PutLogEvents` |
 | `DynamoDbExporter` | `dynamodb` | A `DynamoDB` table you choose, one item per record | `dynamodb:PutItem` |
 | `FirehoseExporter` | `firehose` | A Firehose delivery stream you choose, one newline-terminated JSON record per call | `firehose:PutRecord` |
+| `RedshiftExporter` | `redshift` | A Redshift table you choose, one row per execution | `redshift-data:ExecuteStatement`, plus `redshift-serverless:GetCredentials` (Serverless) or `redshift:GetClusterCredentialsWithIAM` (provisioned cluster) |
 | `S3Exporter` | `s3` | A bucket you choose, one object per execution | `s3:PutObject` |
 | `SqsExporter` | `sqs` | An SQS queue you choose, one message per record | `sqs:SendMessage` |
 
@@ -66,7 +67,7 @@ is behind its own feature, so a build compiles only the clients of the
 exporters it enables. To use an exporter, enable its feature:
 
 ```toml
-aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["aurora", "cloudwatch-logs", "dynamodb", "firehose", "s3", "sqs"] }
+aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["aurora", "cloudwatch-logs", "dynamodb", "firehose", "redshift", "s3", "sqs"] }
 ```
 
 `DynamoDbExporter` writes each record as one item. The item has the
@@ -78,19 +79,31 @@ table then has only the partition key, and each record replaces the
 previous record of the same execution. `partition_key` and `sort_key`
 rename the attributes.
 
+`RedshiftExporter` runs one `MERGE` statement per record with the Redshift
+Data API. The statement matches rows on `execution_arn`, so the table holds
+one row per execution. The exporter does not create the table. Create it
+before the function runs, with the columns `execution_arn`,
+`execution_name`, `function_name`, `status`, `start_time`, `end_time`,
+`duration_ms`, `record_json` (type `SUPER`) and `emitted_at`. The builder
+needs `workgroup_name` (Redshift Serverless) or `cluster_identifier`
+(provisioned cluster), and `build()` returns an error without one. The
+exporter does not wait for the statement to finish. So an export succeeds
+when Redshift accepts the statement.
+
 `LambdaLogExporter`, `CloudWatchLogsExporter` and `DynamoDbExporter` write
-the `operationsByName` form of the record. `S3Exporter` writes the
-`operations` array. `AuroraExporter` stores the `operations` array in the
-`record_json` column. `SqsExporter` and `FirehoseExporter` write the
-`operations` array by default, and each builder's `operations_format`
-method changes that. `DynamoDbExporter` truncates a record larger than
-400,000 bytes by default. `AuroraExporter` and `FirehoseExporter` each
-truncate a record larger than 1,000,000 bytes by default. `S3Exporter`
-truncates a record larger than 5,000,000 bytes by default. Each other
-exporter truncates a record larger than 256,000 bytes by default.
-Truncation drops operation results first, then whole operations, then the
-input, then the output. A truncated record carries `truncated: true` and
-the counts of what it dropped.
+the `operationsByName` form of the record. `S3Exporter` and
+`RedshiftExporter` write the `operations` array. `AuroraExporter` stores
+the `operations` array in the `record_json` column. `SqsExporter` and
+`FirehoseExporter` write the `operations` array by default, and each
+builder's `operations_format` method changes that. `DynamoDbExporter`
+truncates a record larger than 400,000 bytes by default.
+`AuroraExporter`, `FirehoseExporter` and `RedshiftExporter` each truncate
+a record larger than 1,000,000 bytes by default. `S3Exporter` truncates a
+record larger than 5,000,000 bytes by default. Each other exporter
+truncates a record larger than 256,000 bytes by default. Truncation drops
+operation results first, then whole operations, then the input, then the
+output. A truncated record carries `truncated: true` and the counts of
+what it dropped.
 
 Each size check serializes the whole record. So truncation does not check
 the size after every drop. Each phase binary searches the number of
@@ -159,9 +172,9 @@ let telemetry = DurableExecutionTelemetry::builder()
 The crate is its own cargo workspace. The SDK's dependency allowlist does
 not include the AWS service clients the exporters use
 (`aws-sdk-cloudwatchlogs`, `aws-sdk-dynamodb`, `aws-sdk-firehose`,
-`aws-sdk-rdsdata`, `aws-sdk-s3`, `aws-sdk-sqs`), so the crate is not a
-member of the root workspace.
+`aws-sdk-rdsdata`, `aws-sdk-redshiftdata`, `aws-sdk-s3`, `aws-sdk-sqs`),
+so the crate is not a member of the root workspace.
 `make workspaces WORKSPACES=telemetry-exporter` checks the formatting,
-builds, lints, runs the tests and builds the docs. It lints, tests and
-builds the docs twice: with no feature and with every feature.
+builds, lints, runs the tests and builds the docs. It lints,
+tests and builds the docs twice: with no feature and with every feature.
 It also lints once for each feature alone.

@@ -7,6 +7,7 @@ mod aurora;
     feature = "cloudwatch-logs",
     feature = "dynamodb",
     feature = "firehose",
+    feature = "redshift",
     feature = "s3",
     feature = "sqs"
 ))]
@@ -18,6 +19,8 @@ mod dynamodb;
 #[cfg(feature = "firehose")]
 mod firehose;
 mod lambda_log;
+#[cfg(feature = "redshift")]
+mod redshift;
 #[cfg(feature = "s3")]
 mod s3;
 #[cfg(feature = "sqs")]
@@ -32,6 +35,8 @@ pub use dynamodb::{DynamoDbExporter, DynamoDbExporterBuilder};
 #[cfg(feature = "firehose")]
 pub use firehose::{FirehoseExporter, FirehoseExporterBuilder};
 pub use lambda_log::LambdaLogExporter;
+#[cfg(feature = "redshift")]
+pub use redshift::{RedshiftExporter, RedshiftExporterBuilder};
 #[cfg(feature = "s3")]
 pub use s3::{S3Exporter, S3ExporterBuilder, S3Partitioning};
 #[cfg(feature = "sqs")]
