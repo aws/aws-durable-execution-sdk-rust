@@ -37,16 +37,20 @@
 //!
 //! # Features
 //!
-//! No feature is on by default. An exporter that needs a service client is
-//! behind its own feature, so a build compiles only the clients of the
-//! exporters it enables.
+//! No feature is on by default. An exporter that needs a service client or an
+//! extra part of `tokio` is behind its own feature, so a build compiles only
+//! the dependencies of the exporters it enables.
 //!
 //! | Feature | Enables |
 //! | --- | --- |
+//! | `aurora` | `AuroraExporter`, which upserts one row per execution through the RDS Data API |
 //! | `cloudwatch-logs` | `CloudWatchLogsExporter`, which writes to a log group of your choice |
 //! | `dynamodb` | `DynamoDbExporter`, which writes each record as an item of a table |
+//! | `eventbridge` | `EventBridgeExporter`, which publishes each record as an event |
+//! | `file` | `FileExporter`, which writes to files in a directory |
 //! | `firehose` | `FirehoseExporter`, which sends each record to a Firehose delivery stream |
 //! | `http` | `HttpExporter`, which sends each record to an HTTP endpoint |
+//! | `redshift` | `RedshiftExporter`, which upserts one row per execution into a Redshift table |
 //! | `s3` | `S3Exporter`, which writes one object per execution to a bucket |
 //! | `sqs` | `SqsExporter`, which sends each record to an SQS queue |
 
@@ -74,15 +78,23 @@ pub use config::{
     ContentConfig, ContentSetting, EmitMode, OperationDetail, OperationOverride, Transform,
 };
 pub use exporter::{ExportFuture, TelemetryExporter};
+#[cfg(feature = "aurora")]
+pub use exporters::{AuroraEngine, AuroraExporter, AuroraExporterBuilder};
 #[cfg(feature = "cloudwatch-logs")]
 pub use exporters::{CloudWatchLogsExporter, CloudWatchLogsExporterBuilder};
 pub use exporters::{DEFAULT_MAX_RECORD_SIZE_BYTES, LambdaLogExporter};
 #[cfg(feature = "dynamodb")]
 pub use exporters::{DynamoDbExporter, DynamoDbExporterBuilder};
+#[cfg(feature = "eventbridge")]
+pub use exporters::{EventBridgeExporter, EventBridgeExporterBuilder};
+#[cfg(feature = "file")]
+pub use exporters::{FileExporter, FileExporterBuilder, FileMode};
 #[cfg(feature = "firehose")]
 pub use exporters::{FirehoseExporter, FirehoseExporterBuilder};
 #[cfg(feature = "http")]
 pub use exporters::{HttpExporter, HttpExporterBuilder, HttpMethod};
+#[cfg(feature = "redshift")]
+pub use exporters::{RedshiftExporter, RedshiftExporterBuilder};
 #[cfg(feature = "s3")]
 pub use exporters::{S3Exporter, S3ExporterBuilder, S3Partitioning};
 #[cfg(feature = "sqs")]
@@ -105,17 +117,35 @@ pub use truncation::truncate_record;
 #[cfg(feature = "cloudwatch-logs")]
 pub use aws_sdk_cloudwatchlogs::Client as CloudWatchLogsClient;
 
+// `AuroraExporterBuilder::client` takes this type, which another crate
+// defines. The re-export has the same purpose as the one above.
+#[cfg(feature = "aurora")]
+pub use aws_sdk_rdsdata::Client as RdsDataClient;
+
 // `DynamoDbExporterBuilder::client` takes this type. The re-export is there
 // for the same reason as `CloudWatchLogsClient`: a caller needs no direct
 // dependency on `aws-sdk-dynamodb`, and no second version of it.
 #[cfg(feature = "dynamodb")]
 pub use aws_sdk_dynamodb::Client as DynamoDbClient;
 
+// `EventBridgeExporterBuilder::client` takes this type. The re-export is
+// there for the same reason as `CloudWatchLogsClient`.
+#[cfg(feature = "eventbridge")]
+pub use aws_sdk_eventbridge::Client as EventBridgeClient;
+
 // `FirehoseExporterBuilder::client` takes this type, which another crate
 // defines. The re-export lets a caller name it without a direct dependency
 // on `aws-sdk-firehose`, for the same reason as `CloudWatchLogsClient`.
 #[cfg(feature = "firehose")]
 pub use aws_sdk_firehose::Client as FirehoseClient;
+
+// `RedshiftExporterBuilder::client` takes this type, which another crate
+// defines. Without the re-export, a caller would need a direct dependency on
+// `aws-sdk-redshiftdata` to name it. The caller's version of that crate could
+// then differ from this crate's version. The two `Client` types would not
+// match.
+#[cfg(feature = "redshift")]
+pub use aws_sdk_redshiftdata::Client as RedshiftDataClient;
 
 // `S3ExporterBuilder::client` takes this type, which another crate defines.
 // Without the re-export, a caller would need a direct dependency on

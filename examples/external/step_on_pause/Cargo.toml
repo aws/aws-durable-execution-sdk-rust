@@ -1,0 +1,22 @@
+[package]
+name = "step_on_pause"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.94.1"
+publish = false
+description = "Example: send the execution ARN to an SQS queue when a step pauses"
+
+[[bin]]
+name = "step_on_pause"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+aws-config = { version = "1.13", default-features = false, features = ["default-https-client", "rt-tokio", "behavior-version-latest"] }
+aws-durable-execution-sdk = { path = "../../.." }
+aws-sdk-sqs = { version = "1.123", default-features = false, features = ["default-https-client", "rt-tokio", "behavior-version-latest"] }
+lambda_runtime = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
