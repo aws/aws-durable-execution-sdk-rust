@@ -131,10 +131,141 @@ The exporter does not create the index, a template or a lifecycle policy.
 Any status outside 200 to 299 is an export error that names the status and
 includes the first 500 characters of the response body.
 
-Elasticsearch dynamically maps `executionArn` as text with a `keyword`
-subfield. Exact-match queries and aggregations use `executionArn.keyword`.
-For a stable mapping, create an index template that maps `executionArn` as
-`keyword` before the first export.
+**An index template is required before the first export.** The fields
+`input`, `output` and `operations[].result` hold arbitrary JSON. Elasticsearch
+dynamic mapping fixes the type of a field from its first value. A later record
+whose value has another type (string, object or number), or two operation
+results of different types in one record, is rejected with status 400 and the
+record is dropped. So create this template before the first export:
+
+```text
+PUT _index_template/durable-execution-telemetry
+{
+  "index_patterns": [
+    "durable-execution-telemetry*"
+  ],
+  "priority": 100,
+  "template": {
+    "mappings": {
+      "dynamic": false,
+      "properties": {
+        "recordType": {
+          "type": "keyword"
+        },
+        "schemaVersion": {
+          "type": "keyword"
+        },
+        "emittedAt": {
+          "type": "date"
+        },
+        "executionArn": {
+          "type": "keyword"
+        },
+        "executionName": {
+          "type": "keyword"
+        },
+        "functionName": {
+          "type": "keyword"
+        },
+        "functionQualifier": {
+          "type": "keyword"
+        },
+        "region": {
+          "type": "keyword"
+        },
+        "accountId": {
+          "type": "keyword"
+        },
+        "status": {
+          "type": "keyword"
+        },
+        "startTime": {
+          "type": "date"
+        },
+        "endTime": {
+          "type": "date"
+        },
+        "durationMs": {
+          "type": "long"
+        },
+        "error": {
+          "properties": {
+            "name": {
+              "type": "keyword"
+            },
+            "message": {
+              "type": "text"
+            }
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "operations": {
+          "properties": {
+            "id": {
+              "type": "keyword"
+            },
+            "name": {
+              "type": "keyword"
+            },
+            "type": {
+              "type": "keyword"
+            },
+            "subType": {
+              "type": "keyword"
+            },
+            "parentId": {
+              "type": "keyword"
+            },
+            "status": {
+              "type": "keyword"
+            },
+            "startTime": {
+              "type": "date"
+            },
+            "endTime": {
+              "type": "date"
+            },
+            "durationMs": {
+              "type": "long"
+            },
+            "attempt": {
+              "type": "long"
+            },
+            "error": {
+              "properties": {
+                "name": {
+                  "type": "keyword"
+                },
+                "message": {
+                  "type": "text"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+The template sets `"dynamic": false`. The listed fields are indexed. The other
+fields (`input`, `output`, `operations[].result`, `error.cause`,
+`operationsByName` and the `dropped*` counters) stay in `_source` and are not
+indexed, so their type can vary. The template matches the index pattern
+`durable-execution-telemetry*`. If you set another `index_name`, change
+`index_patterns` to match it. With the template, `executionArn` is a `keyword`
+field, so exact-match queries and aggregations use `executionArn` directly.
+
+The API key or user needs the `index` (or `write`) privilege on the index. To
+let the first write create the index, it also needs `auto_configure` or
+`create_index`.
+
+An endpoint with a query or a fragment is an export error, and the exporter
+sends no request. The exporter percent-encodes `index_name` as one path
+segment, so `/`, `?` and `#` in it cannot change the request path.
 
 `index_name` must be a regular index or an alias, not a data stream. A data
 stream accepts only `create` operations, so it rejects the overwrite-by-id

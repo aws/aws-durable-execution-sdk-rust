@@ -7,7 +7,7 @@ use aws_durable_execution_sdk::BoxError;
 use aws_smithy_types::base64;
 
 use crate::exporter::{ExportFuture, TelemetryExporter};
-use crate::http::HttpSender;
+use crate::http::{HttpSender, REDACTED};
 use crate::record::TelemetryRecord;
 use crate::render::{OperationsFormat, render_json};
 
@@ -82,7 +82,6 @@ impl fmt::Debug for Auth {
 ///     .build();
 /// # drop(exporter);
 /// ```
-#[derive(Debug)]
 pub struct ElasticExporter {
     endpoint: String,
     index_name: String,
@@ -92,7 +91,6 @@ pub struct ElasticExporter {
 }
 
 /// Builds an [`ElasticExporter`].
-#[derive(Debug)]
 #[must_use]
 pub struct ElasticExporterBuilder {
     endpoint: String,
@@ -100,6 +98,52 @@ pub struct ElasticExporterBuilder {
     auth: Auth,
     timeout_ms: u64,
     max_record_size_bytes: usize,
+}
+
+// The endpoint is a URL, and a URL can hold a credential in its user
+// information or its query. A derived `Debug` would print it. So `Debug`
+// is written by hand, and prints `<redacted>` in place of the endpoint.
+//
+// Each `fmt` names every field in its pattern. So a new field does not
+// compile until `fmt` handles it.
+impl fmt::Debug for ElasticExporter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            endpoint: _,
+            index_name,
+            auth,
+            max_record_size_bytes,
+            sender,
+        } = self;
+        formatter
+            .debug_struct("ElasticExporter")
+            .field("endpoint", &REDACTED)
+            .field("index_name", index_name)
+            .field("auth", auth)
+            .field("max_record_size_bytes", max_record_size_bytes)
+            .field("sender", sender)
+            .finish()
+    }
+}
+
+impl fmt::Debug for ElasticExporterBuilder {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            endpoint: _,
+            index_name,
+            auth,
+            timeout_ms,
+            max_record_size_bytes,
+        } = self;
+        formatter
+            .debug_struct("ElasticExporterBuilder")
+            .field("endpoint", &REDACTED)
+            .field("index_name", index_name)
+            .field("auth", auth)
+            .field("timeout_ms", timeout_ms)
+            .field("max_record_size_bytes", max_record_size_bytes)
+            .finish()
+    }
 }
 
 impl ElasticExporter {
@@ -119,14 +163,19 @@ impl ElasticExporter {
         }
     }
 
-    /// The URL of the document for `execution_arn`.
-    fn document_url(&self, execution_arn: &str) -> String {
-        format!(
+    /// The URL of the document for `execution_arn`. The index name and the
+    /// id are each one encoded path segment. An endpoint with a query or a
+    /// fragment is an error, because the path would join the query.
+    fn document_url(&self, execution_arn: &str) -> Result<String, BoxError> {
+        if self.endpoint.contains(['?', '#']) {
+            return Err("ElasticExporter: the endpoint must not have a query or a fragment".into());
+        }
+        Ok(format!(
             "{}/{}/_doc/{}",
             self.endpoint,
-            self.index_name,
+            encode_uri_component(&self.index_name),
             encode_uri_component(execution_arn)
-        )
+        ))
     }
 
     /// The value of the `Authorization` header.
@@ -147,7 +196,7 @@ impl ElasticExporter {
         // The scheduler truncated the record to the size of the Array
         // rendering. So the same format is rendered here.
         let body = render_json(record, OperationsFormat::Array)?;
-        let url = self.document_url(&record.execution_arn);
+        let url = self.document_url(&record.execution_arn)?;
         let headers = vec![
             ("Content-Type".to_owned(), "application/json".to_owned()),
             ("Authorization".to_owned(), authorization),
@@ -382,8 +431,70 @@ mod tests {
             .index_name("idx")
             .build();
         assert_eq!(
-            exporter.document_url(ARN),
+            exporter.document_url(ARN).expect("url"),
             format!("https://x.example/idx/_doc/{ENCODED_ARN}")
+        );
+    }
+
+    #[test]
+    fn the_document_url_encodes_the_index_name_as_one_segment() {
+        let exporter = ElasticExporter::builder("https://x.example")
+            .index_name("a/b?c#d")
+            .build();
+        assert_eq!(
+            exporter.document_url("e").expect("url"),
+            "https://x.example/a%2Fb%3Fc%23d/_doc/e"
+        );
+    }
+
+    #[test]
+    fn debug_output_omits_the_endpoint() {
+        let key = secret();
+        let password = secret();
+        let endpoint = "https://user:url-secret@x.example/?token=query-secret";
+        let builder = ElasticExporter::builder(endpoint).api_key(&key);
+        let builder_text = format!("{builder:?}");
+        let exporter_text = format!("{:?}", builder.build());
+        let basic = ElasticExporter::builder(endpoint).basic_auth("user", &password);
+        let basic_builder_text = format!("{basic:?}");
+        let basic_text = format!("{basic_builder_text}{:?}", basic.build());
+        for text in [builder_text, exporter_text, basic_text] {
+            assert!(text.contains(r#"endpoint: "<redacted>""#), "{text}");
+            for hidden in ["url-secret", "query-secret", "x.example", &key, &password] {
+                assert!(!text.contains(hidden), "{text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_with_a_query_or_fragment_is_an_export_error_and_sends_nothing() {
+        for endpoint in ["http://127.0.0.1:1?x=1", "http://127.0.0.1:1#f"] {
+            let exporter = ElasticExporter::builder(endpoint).api_key("abc").build();
+            let error = exporter
+                .export(&record(vec![]))
+                .await
+                .expect_err("bad endpoint");
+            assert_eq!(
+                error.to_string(),
+                "ElasticExporter: the endpoint must not have a query or a fragment"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_index_name_with_reserved_characters_cannot_change_the_path() {
+        let (url, server) = serve_once(ok("{}")).await;
+        let exporter = ElasticExporter::builder(endpoint_of(&url))
+            .index_name("a/b?c#d")
+            .api_key("abc")
+            .build();
+        let mut execution = record(vec![]);
+        execution.execution_arn = "e".to_owned();
+        exporter.export(&execution).await.expect("exported");
+        let request = server.await.expect("server");
+        assert!(
+            request.starts_with("PUT /a%2Fb%3Fc%23d/_doc/e HTTP/1.1\r\n"),
+            "{request}"
         );
     }
 
