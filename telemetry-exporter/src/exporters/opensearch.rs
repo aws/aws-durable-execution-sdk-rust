@@ -13,7 +13,7 @@ use aws_smithy_types::base64;
 use aws_smithy_types::error::display::DisplayErrorContext;
 
 use crate::exporter::{ExportFuture, TelemetryExporter};
-use crate::http::{HttpSender, REDACTED};
+use crate::http::{HttpSender, REDACTED, check_request};
 use crate::record::TelemetryRecord;
 use crate::render::{OperationsFormat, render_json};
 
@@ -375,14 +375,15 @@ impl OpenSearchExporterBuilder {
     ///
     /// # Errors
     ///
-    /// This version returns no error. The return type is a `Result` so
-    /// that a later version can check the configuration here.
+    /// Returns an error when the document URL, which is the endpoint
+    /// followed by the index name, does not parse or does not start with
+    /// `http://` or `https://`.
     pub fn build(self) -> Result<OpenSearchExporter, BoxError> {
         let endpoint = match self.endpoint.strip_suffix('/') {
             Some(trimmed) => trimmed.to_owned(),
             None => self.endpoint,
         };
-        Ok(OpenSearchExporter {
+        let exporter = OpenSearchExporter {
             endpoint,
             index_name: self.index_name,
             region: self.region,
@@ -390,7 +391,13 @@ impl OpenSearchExporterBuilder {
             max_record_size_bytes: self.max_record_size_bytes,
             sender: HttpSender::new(Duration::from_millis(self.timeout_ms)),
             config: tokio::sync::OnceCell::new(),
-        })
+        };
+        // The document URL of each record differs only in the document id,
+        // which `document_url` percent-encodes. So the URL with an empty id
+        // parses when the URL of each record parses.
+        check_request("PUT", &exporter.document_url(""), &[])
+            .map_err(|error| format!("OpenSearchExporter: {error}"))?;
+        Ok(exporter)
     }
 }
 
@@ -479,6 +486,42 @@ mod tests {
             .region(Region::new("us-east-1"))
             .credentials_provider(SharedCredentialsProvider::new(credentials()))
             .build()
+    }
+
+    #[test]
+    fn an_endpoint_that_does_not_parse_is_a_build_error() {
+        let error = OpenSearchExporter::builder("my-domain.us-east-1.es.amazonaws.com")
+            .build()
+            .expect_err("no scheme");
+        let text = error.to_string();
+        assert!(
+            text.starts_with("OpenSearchExporter: invalid URL: "),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_endpoint_without_an_http_scheme_is_a_build_error() {
+        let error = OpenSearchExporter::builder("htps://x.example")
+            .build()
+            .expect_err("misspelled scheme");
+        assert_eq!(
+            error.to_string(),
+            "OpenSearchExporter: invalid URL: the URL must start with http:// or https://"
+        );
+    }
+
+    #[test]
+    fn an_index_name_that_makes_the_url_invalid_is_a_build_error() {
+        let error = OpenSearchExporter::builder("https://x.example")
+            .index_name("my index")
+            .build()
+            .expect_err("space in the index name");
+        let text = error.to_string();
+        assert!(
+            text.starts_with("OpenSearchExporter: invalid URL: "),
+            "{text}"
+        );
     }
 
     #[test]
