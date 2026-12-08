@@ -66,22 +66,22 @@ file = ["tokio/fs", "tokio/io-util"]
 # Enables `FirehoseExporter`.
 firehose = ["dep:aws-config", "dep:aws-sdk-firehose", "dep:aws-smithy-types"]
 # Enables `HttpExporter`.
-http = ["http-client"]
+http = ["__http-client"]
 # Enables `OpenSearchExporter`.
 opensearch = [
-    "http-client",
+    "__http-client",
     "dep:aws-config",
     "dep:aws-credential-types",
     "dep:aws-sigv4",
 ]
 # Enables `OtelExporter`.
-otel = ["http-client"]
+otel = ["__http-client"]
 # Enables the crates that the private HTTP sender in `src/http.rs` uses. It
-# is not part of the public API, and alone it compiles no exporter and no
-# sender. The feature of an exporter that sends HTTP requests lists this
-# feature. The gate on `mod http` in `src/lib.rs` lists that exporter's
-# feature.
-http-client = [
+# is not part of the public API, so its name starts with `__` and a dependent
+# crate does not enable it. Alone it compiles no exporter and no sender. The
+# feature of an exporter that sends HTTP requests lists this feature. The
+# gate on `mod http` in `src/lib.rs` lists that exporter's feature.
+__http-client = [
     "dep:aws-smithy-http-client",
     "dep:aws-smithy-runtime-api",
     "dep:aws-smithy-types",

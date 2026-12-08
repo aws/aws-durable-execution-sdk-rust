@@ -12,8 +12,8 @@ use crate::record::{ExecutionStatus, TelemetryRecord};
 use crate::render::{OperationsFormat, render_json};
 use crate::timestamp::parse_iso_ms_any_precision;
 
-/// The default request timeout, in milliseconds.
-const DEFAULT_TIMEOUT_MS: u64 = 10_000;
+/// The default request timeout.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The default size limit of the OTLP request body, in bytes.
 const DEFAULT_MAX_RECORD_SIZE_BYTES: usize = 1_000_000;
@@ -63,11 +63,13 @@ pub enum OtlpProtocol {
 /// # Examples
 ///
 /// ```no_run
+/// use std::time::Duration;
+///
 /// use aws_durable_execution_sdk_telemetry_exporter::OtelExporter;
 ///
 /// let exporter = OtelExporter::builder("https://otlp.example.com/v1/logs")
 ///     .header("Authorization", "Bearer token")
-///     .timeout_ms(5_000)
+///     .timeout(Duration::from_secs(5))
 ///     .build()?;
 /// # drop(exporter);
 /// # Ok::<(), aws_durable_execution_sdk::BoxError>(())
@@ -86,7 +88,7 @@ pub struct OtelExporterBuilder {
     endpoint: String,
     headers: Vec<(String, String)>,
     protocol: OtlpProtocol,
-    timeout_ms: u64,
+    timeout: Duration,
     operations_format: OperationsFormat,
     max_record_size_bytes: usize,
 }
@@ -124,7 +126,7 @@ impl fmt::Debug for OtelExporterBuilder {
             endpoint: _,
             headers,
             protocol,
-            timeout_ms,
+            timeout,
             operations_format,
             max_record_size_bytes,
         } = self;
@@ -133,7 +135,7 @@ impl fmt::Debug for OtelExporterBuilder {
             .field("endpoint", &REDACTED)
             .field("headers", &RedactedHeaders(headers))
             .field("protocol", protocol)
-            .field("timeout_ms", timeout_ms)
+            .field("timeout", timeout)
             .field("operations_format", operations_format)
             .field("max_record_size_bytes", max_record_size_bytes)
             .finish()
@@ -148,7 +150,7 @@ impl OtelExporter {
             endpoint: endpoint.into(),
             headers: Vec::new(),
             protocol: OtlpProtocol::HttpJson,
-            timeout_ms: DEFAULT_TIMEOUT_MS,
+            timeout: DEFAULT_TIMEOUT,
             operations_format: OperationsFormat::Array,
             max_record_size_bytes: DEFAULT_MAX_RECORD_SIZE_BYTES,
         }
@@ -276,9 +278,9 @@ impl OtelExporterBuilder {
         self
     }
 
-    /// Sets the request timeout in milliseconds. The default is 10,000.
-    pub fn timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.timeout_ms = timeout_ms;
+    /// Sets the request timeout. The default is 10 seconds.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
         self
     }
 
@@ -307,7 +309,7 @@ impl OtelExporterBuilder {
         if self.protocol != OtlpProtocol::HttpJson {
             return Err("OtelExporter: http/protobuf is not supported. Use http/json.".into());
         }
-        let timeout = Duration::from_millis(self.timeout_ms);
+        let timeout = self.timeout;
         let exporter = OtelExporter {
             endpoint: self.endpoint,
             headers: self.headers,
@@ -391,7 +393,7 @@ mod tests {
         let exporter = OtelExporter::builder("http://x/")
             .header("a", "1")
             .protocol(OtlpProtocol::HttpJson)
-            .timeout_ms(250)
+            .timeout(Duration::from_millis(250))
             .operations_format(OperationsFormat::Both)
             .max_record_size_bytes(99)
             .build()
@@ -725,7 +727,7 @@ mod tests {
     async fn a_slow_endpoint_is_a_timeout_error() {
         let (url, _server) = serve_once(Reply::Silent).await;
         let exporter = OtelExporter::builder(url)
-            .timeout_ms(100)
+            .timeout(Duration::from_millis(100))
             .build()
             .expect("built");
         let error = exporter.export(&record(vec![])).await.unwrap_err();
