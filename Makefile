@@ -113,7 +113,7 @@ workspace-telemetry-exporter: telemetry-exporter-test
 # feature compiles. A user who enables one feature gets a build that
 # fails. So the lint also runs once for each feature alone. Add each new
 # feature to this list.
-TELEMETRY_EXPORTER_FEATURES := aurora cloudwatch-logs dynamodb elastic eventbridge file firehose http http-client opensearch redshift s3 sqs
+TELEMETRY_EXPORTER_FEATURES := aurora cloudwatch-logs dynamodb elastic eventbridge file firehose http http-client opensearch otel redshift s3 sqs
 telemetry-exporter-test:
 	cd telemetry-exporter && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 	cd telemetry-exporter && for feature in $(TELEMETRY_EXPORTER_FEATURES); do \

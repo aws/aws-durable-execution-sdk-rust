@@ -148,10 +148,10 @@ pub(crate) const REDACTED: &str = "<redacted>";
 /// Only an exporter that takes headers from the caller uses this type. An
 /// unused type fails the lint. So the type is compiled only for the feature
 /// of such an exporter.
-#[cfg(feature = "http")]
+#[cfg(any(feature = "http", feature = "otel"))]
 pub(crate) struct RedactedHeaders<'a>(pub(crate) &'a [(String, String)]);
 
-#[cfg(feature = "http")]
+#[cfg(any(feature = "http", feature = "otel"))]
 impl std::fmt::Debug for RedactedHeaders<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
