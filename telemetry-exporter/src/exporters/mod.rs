@@ -23,7 +23,13 @@ mod eventbridge;
 mod file;
 #[cfg(feature = "firehose")]
 mod firehose;
+#[cfg(feature = "http")]
+mod http;
 mod lambda_log;
+#[cfg(feature = "opensearch")]
+mod opensearch;
+#[cfg(feature = "otel")]
+mod otel;
 #[cfg(feature = "redshift")]
 mod redshift;
 #[cfg(feature = "s3")]
@@ -43,7 +49,13 @@ pub use eventbridge::{EventBridgeExporter, EventBridgeExporterBuilder};
 pub use file::{FileExporter, FileExporterBuilder, FileMode};
 #[cfg(feature = "firehose")]
 pub use firehose::{FirehoseExporter, FirehoseExporterBuilder};
+#[cfg(feature = "http")]
+pub use http::{HttpExporter, HttpExporterBuilder, HttpMethod};
 pub use lambda_log::LambdaLogExporter;
+#[cfg(feature = "opensearch")]
+pub use opensearch::{OpenSearchExporter, OpenSearchExporterBuilder};
+#[cfg(feature = "otel")]
+pub use otel::{OtelExporter, OtelExporterBuilder, OtlpProtocol};
 #[cfg(feature = "redshift")]
 pub use redshift::{RedshiftExporter, RedshiftExporterBuilder};
 #[cfg(feature = "s3")]
