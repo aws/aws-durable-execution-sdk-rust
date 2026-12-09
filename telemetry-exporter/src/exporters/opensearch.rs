@@ -392,9 +392,10 @@ impl OpenSearchExporterBuilder {
             sender: HttpSender::new(self.timeout),
             config: tokio::sync::OnceCell::new(),
         };
-        // The document URL of each record differs only in the document id,
-        // which `document_url` percent-encodes. So the URL with an empty id
-        // parses when the URL of each record parses.
+        // The document URL of each record is this URL followed by the
+        // percent-encoded document id. The encoded id holds only characters
+        // that are valid in a URL. So when this URL is valid, the URL of
+        // each record is valid.
         check_request("PUT", &exporter.document_url(""), &[])
             .map_err(|error| format!("OpenSearchExporter: {error}"))?;
         Ok(exporter)
