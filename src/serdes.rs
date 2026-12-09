@@ -1179,14 +1179,7 @@ impl FileSystemSerdes {
                         ))
                     })
                 }
-                "file" => {
-                    if parsed.file.is_none() {
-                        return Err(Box::new(FileSystemSerdesError::new(
-                            "file envelope is missing its 'file' field".to_owned(),
-                        )));
-                    }
-                    self.read_own_file(context)
-                }
+                "file" => self.read_own_file(context),
                 other => Err(Box::new(FileSystemSerdesError::new(format!(
                     "unsupported envelope kind '{other}'"
                 )))),
