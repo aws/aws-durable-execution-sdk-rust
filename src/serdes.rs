@@ -1325,7 +1325,7 @@ impl FileSystemSerdes {
                     format!("{enc_fn}/{enc_exec}/{enc_inv}")
                 } else {
                     // Fallback: percent-encode the whole ARN.
-                    percent_encode(&context.durable_execution_arn)
+                    encode_segment(&context.durable_execution_arn, self.config.path_encoding)
                 }
             }
             FileSystemPathEncoding::Hash => sha256_hex(&context.durable_execution_arn),
@@ -3192,8 +3192,21 @@ mod tests {
             let read: serde_json::Value = serdes.deserialize_sync(envelope, &ctx).unwrap();
             assert_eq!(read, serde_json::json!(2));
         }
-        let leftovers = std::fs::read_dir(tmp.join("fn/e/i")).unwrap().count();
-        assert_eq!(leftovers, 1);
+        let file_count = std::fs::read_dir(tmp.join("fn/e/i")).unwrap().count();
+        assert_eq!(file_count, 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn serialize_encodes_dot_arn_into_its_own_directory() {
+        let tmp = scratch_path("dot_arn_directory");
+        let serdes = FileSystemSerdes::new(tmp.to_string_lossy().to_string());
+        let ctx = SerdesContext::new("step-1", ".");
+
+        serdes.serialize_sync(&serde_json::json!(1), &ctx).unwrap();
+
+        assert!(tmp.join("%2E/step-1.json").is_file());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
