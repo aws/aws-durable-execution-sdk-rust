@@ -74,6 +74,8 @@ opensearch = [
     "dep:aws-credential-types",
     "dep:aws-sigv4",
 ]
+# Enables `OtelExporter`.
+otel = ["http-client"]
 # Enables the crates that the private HTTP sender in `src/http.rs` uses. It
 # is not part of the public API, and alone it compiles no exporter and no
 # sender. The feature of an exporter that sends HTTP requests lists this
