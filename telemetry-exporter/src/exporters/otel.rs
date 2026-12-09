@@ -733,7 +733,7 @@ mod tests {
         let error = exporter.export(&record(vec![])).await.unwrap_err();
         assert_eq!(
             error.to_string(),
-            "OtelExporter: request timed out after 100 ms"
+            "OtelExporter: request timed out after 100ms"
         );
     }
 

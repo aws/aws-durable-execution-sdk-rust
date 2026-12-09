@@ -93,7 +93,7 @@ impl HttpSender {
         let timeout = self.timeout;
         tokio::time::timeout(timeout, self.round_trip(request))
             .await
-            .map_err(|_| format!("request timed out after {} ms", timeout.as_millis()))?
+            .map_err(|_| format!("request timed out after {timeout:?}"))?
     }
 
     /// Sends `request` and reads the whole response body.
@@ -389,7 +389,18 @@ pub(crate) mod tests {
             .send("POST", &url, &[], String::new())
             .await
             .unwrap_err();
-        assert_eq!(error.to_string(), "request timed out after 100 ms");
+        assert_eq!(error.to_string(), "request timed out after 100ms");
+    }
+
+    #[tokio::test]
+    async fn the_timeout_error_keeps_a_timeout_below_one_millisecond() {
+        let (url, _server) = serve_once(Reply::Silent).await;
+        let sender = HttpSender::new(Duration::from_micros(500));
+        let error = sender
+            .send("POST", &url, &[], String::new())
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "request timed out after 500µs");
     }
 
     #[tokio::test]

@@ -806,7 +806,7 @@ mod tests {
             .expect_err("times out");
         assert_eq!(
             error.to_string(),
-            "OpenSearchExporter: request timed out after 50 ms"
+            "OpenSearchExporter: request timed out after 50ms"
         );
     }
 
