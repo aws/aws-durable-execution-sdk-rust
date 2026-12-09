@@ -76,11 +76,10 @@ enable its feature:
 aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["aurora", "cloudwatch-logs", "dynamodb", "eventbridge", "file", "firehose", "http", "opensearch", "otel", "redshift", "s3", "sqs"] }
 ```
 
-The `build` method of each exporter builder returns
-`Result<_, BoxError>`, except the `build` method of `FileExporterBuilder`,
-which returns the exporter. `build` returns an error when it can tell from
-the configuration alone that every export would fail. It makes no network
-call. A function passes the error up with `?`:
+The `build` method of each exporter builder returns `Result<_, BoxError>`.
+`build` returns an error when it can tell from the configuration alone that
+every export would fail. It makes no network call. A function passes the
+error up with `?`:
 
 ```rust,no_run
 # #[cfg(feature = "http")]
@@ -124,17 +123,17 @@ creates the directory and its parents before the first write.
 ```rust,no_run
 # #[cfg(feature = "file")]
 # {
+use aws_durable_execution_sdk as durable;
 use aws_durable_execution_sdk_telemetry_exporter::{
     DurableExecutionTelemetry, FileExporter, FileMode,
 };
 
-let telemetry = DurableExecutionTelemetry::builder()
-    .exporter(
-        FileExporter::builder("/mnt/efs/telemetry")
-            .mode(FileMode::Json)
-            .build(),
-    )
-    .build();
+fn telemetry() -> Result<DurableExecutionTelemetry, durable::BoxError> {
+    let exporter = FileExporter::builder("/mnt/efs/telemetry")
+        .mode(FileMode::Json)
+        .build()?;
+    Ok(DurableExecutionTelemetry::builder().exporter(exporter).build())
+}
 # }
 ```
 
