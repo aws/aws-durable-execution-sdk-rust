@@ -393,8 +393,9 @@ mod tests {
 
     #[test]
     fn the_api_key_setter_replaces_basic_auth() {
+        let password = secret();
         let exporter = ElasticExporter::builder("https://x.example")
-            .basic_auth("user", "pw")
+            .basic_auth("user", &password)
             .api_key("abc")
             .build();
         assert_eq!(exporter.auth, Auth::ApiKey("abc".to_owned()));
@@ -459,9 +460,15 @@ mod tests {
         let basic_builder_text = format!("{basic:?}");
         let basic_text = format!("{basic_builder_text}{:?}", basic.build());
         for text in [builder_text, exporter_text, basic_text] {
-            assert!(text.contains(r#"endpoint: "<redacted>""#), "{text}");
+            assert!(
+                text.contains(r#"endpoint: "<redacted>""#),
+                "Debug output should show the redacted endpoint"
+            );
             for hidden in ["url-secret", "query-secret", "x.example", &key, &password] {
-                assert!(!text.contains(hidden), "{text}");
+                assert!(
+                    !text.contains(hidden),
+                    "Debug output should not contain a secret"
+                );
             }
         }
     }
