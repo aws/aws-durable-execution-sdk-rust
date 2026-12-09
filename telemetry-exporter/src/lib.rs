@@ -46,6 +46,7 @@
 //! | `aurora` | `AuroraExporter`, which upserts one row per execution through the RDS Data API |
 //! | `cloudwatch-logs` | `CloudWatchLogsExporter`, which writes to a log group of your choice |
 //! | `dynamodb` | `DynamoDbExporter`, which writes each record as an item of a table |
+//! | `elastic` | `ElasticExporter`, which indexes each record in Elastic |
 //! | `eventbridge` | `EventBridgeExporter`, which publishes each record as an event |
 //! | `file` | `FileExporter`, which writes to files in a directory |
 //! | `firehose` | `FirehoseExporter`, which sends each record to a Firehose delivery stream |
@@ -67,7 +68,12 @@ mod config;
 mod contain;
 mod exporter;
 mod exporters;
-#[cfg(any(feature = "http", feature = "opensearch", feature = "otel"))]
+#[cfg(any(
+    feature = "elastic",
+    feature = "http",
+    feature = "opensearch",
+    feature = "otel"
+))]
 mod http;
 mod plugin;
 mod record;
@@ -87,6 +93,8 @@ pub use exporters::{CloudWatchLogsExporter, CloudWatchLogsExporterBuilder};
 pub use exporters::{DEFAULT_MAX_RECORD_SIZE_BYTES, LambdaLogExporter};
 #[cfg(feature = "dynamodb")]
 pub use exporters::{DynamoDbExporter, DynamoDbExporterBuilder};
+#[cfg(feature = "elastic")]
+pub use exporters::{ElasticExporter, ElasticExporterBuilder};
 #[cfg(feature = "eventbridge")]
 pub use exporters::{EventBridgeExporter, EventBridgeExporterBuilder};
 #[cfg(feature = "file")]

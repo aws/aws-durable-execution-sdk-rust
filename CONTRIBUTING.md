@@ -517,13 +517,14 @@ ruleset enforces that for every tag pattern in the table.
 
 1. Open a pull request that sets `version` in the crate's `Cargo.toml`. For
    the SDK, also run `cargo metadata --format-version 1 > /dev/null` in the
-   repository root, in `conformance/` and in `examples/`, so that the SDK's
-   entry in each of the three lockfiles names the new version, and update
-   the version requirement in the README's `[dependencies]` example when the
-   new version no longer matches it. For the telemetry exporter, run the
-   same command in `telemetry-exporter/` and in `conformance/`, the two
-   lockfiles that name the exporter's version, and update the version
-   requirements in the examples of `telemetry-exporter/README.md`.
+   repository root, in `conformance/`, in `examples/` and in
+   `telemetry-exporter/`, so that the SDK's entry in each of the four
+   lockfiles names the new version, and update the version requirement in
+   the README's `[dependencies]` example when the new version no longer
+   matches it. For the telemetry exporter, run the same command in
+   `telemetry-exporter/` and in `conformance/`, the two lockfiles that name
+   the exporter's version, and update the version requirements in the
+   examples of `telemetry-exporter/README.md`.
 2. After the pull request merges, tag the commit it added to `main` with an
    annotated tag, and push the tag:
 
