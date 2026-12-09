@@ -17,6 +17,8 @@ mod call_error;
 mod cloudwatch_logs;
 #[cfg(feature = "dynamodb")]
 mod dynamodb;
+#[cfg(feature = "elastic")]
+mod elastic;
 #[cfg(feature = "eventbridge")]
 mod eventbridge;
 #[cfg(feature = "file")]
@@ -43,6 +45,8 @@ pub use aurora::{AuroraEngine, AuroraExporter, AuroraExporterBuilder};
 pub use cloudwatch_logs::{CloudWatchLogsExporter, CloudWatchLogsExporterBuilder};
 #[cfg(feature = "dynamodb")]
 pub use dynamodb::{DynamoDbExporter, DynamoDbExporterBuilder};
+#[cfg(feature = "elastic")]
+pub use elastic::{ElasticExporter, ElasticExporterBuilder};
 #[cfg(feature = "eventbridge")]
 pub use eventbridge::{EventBridgeExporter, EventBridgeExporterBuilder};
 #[cfg(feature = "file")]
