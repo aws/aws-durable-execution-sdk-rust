@@ -49,6 +49,7 @@ standard output. Lambda sends standard output to the function's log group.
 | `AuroraExporter` | `aurora` | One row per execution in an Aurora PostgreSQL or MySQL table, through the RDS Data API | `rds-data:ExecuteStatement`, and `secretsmanager:GetSecretValue` on the secret |
 | `CloudWatchLogsExporter` | `cloudwatch-logs` | An existing log group you choose, one stream per UTC day | `logs:CreateLogStream`, `logs:PutLogEvents` |
 | `DynamoDbExporter` | `dynamodb` | A `DynamoDB` table you choose, one item per record | `dynamodb:PutItem` |
+| `ElasticExporter` | `elastic` | An Elastic index (Elastic Cloud or self-managed Elasticsearch), one document per execution | None |
 | `EventBridgeExporter` | `eventbridge` | An event bus you choose, one event per record | `events:PutEvents` |
 | `FileExporter` | `file` | Files in a directory: one NDJSON file per UTC day, or one JSON file per execution | None. The function needs write access to the directory. |
 | `FirehoseExporter` | `firehose` | A Firehose delivery stream you choose, one newline-terminated JSON record per call | `firehose:PutRecord` |
@@ -73,7 +74,7 @@ only the dependencies of the exporters it enables. To use an exporter,
 enable its feature:
 
 ```toml
-aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["aurora", "cloudwatch-logs", "dynamodb", "eventbridge", "file", "firehose", "http", "opensearch", "otel", "redshift", "s3", "sqs"] }
+aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["aurora", "cloudwatch-logs", "dynamodb", "elastic", "eventbridge", "file", "firehose", "http", "opensearch", "otel", "redshift", "s3", "sqs"] }
 ```
 
 The `build` method of each exporter builder returns `Result<_, BoxError>`.
@@ -174,6 +175,173 @@ create the index. Any status outside 200 to 299 is an export error that
 names the status and includes the first 500 characters of the response
 body.
 
+`ElasticExporter` sends `PUT {endpoint}/{index}/_doc/{execution ARN}` with
+the `operations` array form of the record as the body. The ARN is
+percent-encoded. A later record of the same execution replaces the document.
+The destination is Elastic Cloud Hosted, Elastic Cloud Serverless or a
+self-managed Elasticsearch cluster. It uses no AWS signing. It has these
+builder methods:
+
+| Builder method | Default | Effect |
+| --- | --- | --- |
+| `index_name` | `durable-execution-telemetry` | The index to write to. |
+| `api_key` | Empty | Sends `Authorization: ApiKey <value>`. The value is the `encoded` field of the `POST /_security/api_key` response, the base64 form of `id:api_key`. An exporter with an empty key fails every export. |
+| `basic_auth` | API key | Sends HTTP basic authentication instead. |
+| `timeout_ms` | `10000` | Fails a request that does not finish in this time. |
+| `max_record_size_bytes` | `10000000` | Truncates a larger record before sending. |
+
+The exporter does not create the index, a template or a lifecycle policy.
+Any status outside 200 to 299 is an export error that names the status and
+includes the first 500 characters of the response body.
+
+**An index template is required before the first export.** The fields
+`input`, `output` and `operations[].result` hold arbitrary JSON. Elasticsearch
+dynamic mapping fixes the type of a field from its first value. A later record
+whose value has another type (string, object or number), or two operation
+results of different types in one record, is rejected with status 400 and the
+record is dropped. So create this template before the first export:
+
+```text
+PUT _index_template/durable-execution-telemetry
+{
+  "index_patterns": [
+    "durable-execution-telemetry*"
+  ],
+  "priority": 100,
+  "template": {
+    "mappings": {
+      "dynamic": false,
+      "properties": {
+        "recordType": {
+          "type": "keyword"
+        },
+        "schemaVersion": {
+          "type": "keyword"
+        },
+        "emittedAt": {
+          "type": "date"
+        },
+        "executionArn": {
+          "type": "keyword"
+        },
+        "executionName": {
+          "type": "keyword"
+        },
+        "functionName": {
+          "type": "keyword"
+        },
+        "functionQualifier": {
+          "type": "keyword"
+        },
+        "region": {
+          "type": "keyword"
+        },
+        "accountId": {
+          "type": "keyword"
+        },
+        "status": {
+          "type": "keyword"
+        },
+        "startTime": {
+          "type": "date"
+        },
+        "endTime": {
+          "type": "date"
+        },
+        "durationMs": {
+          "type": "long"
+        },
+        "error": {
+          "properties": {
+            "name": {
+              "type": "keyword",
+              "ignore_above": 8191
+            },
+            "message": {
+              "type": "text"
+            }
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "operations": {
+          "properties": {
+            "id": {
+              "type": "keyword"
+            },
+            "name": {
+              "type": "keyword"
+            },
+            "type": {
+              "type": "keyword"
+            },
+            "subType": {
+              "type": "keyword"
+            },
+            "parentId": {
+              "type": "keyword"
+            },
+            "status": {
+              "type": "keyword"
+            },
+            "startTime": {
+              "type": "date"
+            },
+            "endTime": {
+              "type": "date"
+            },
+            "durationMs": {
+              "type": "long"
+            },
+            "attempt": {
+              "type": "long"
+            },
+            "error": {
+              "properties": {
+                "name": {
+                  "type": "keyword",
+                  "ignore_above": 8191
+                },
+                "message": {
+                  "type": "text"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+`error.name` and `operations[].error.name` use `ignore_above: 8191`. A longer value stays in `_source` but is not indexed, so it cannot make Elasticsearch reject the record.
+
+The template sets `"dynamic": false`. The listed fields are indexed. The other
+fields (`input`, `output`, `operations[].result`, `operationsByName` and the
+`dropped*` counters) stay in `_source` and are not
+indexed, so their type can vary. The template matches the index pattern
+`durable-execution-telemetry*`. If you set another `index_name`, change
+`index_patterns` to match it. With the template, `executionArn` is a `keyword`
+field, so exact-match queries and aggregations use `executionArn` directly.
+
+The API key or user needs the `index` (or `write`) privilege on the index. To
+let the first write create the index, it also needs `auto_configure` or
+`create_index`.
+
+An endpoint with a query or a fragment is an export error, and the exporter
+sends no request. The exporter percent-encodes `index_name` as one path
+segment, so `/`, `?` and `#` in it cannot change the request path.
+
+`index_name` must be a regular index or an alias, not a data stream. A data
+stream accepts only `create` operations, so it rejects the overwrite-by-id
+call the exporter sends.
+
+The exporter uses the platform trust store and has no per-exporter CA option.
+For a self-managed cluster with a private CA, install the CA in the OS trust
+store or set `SSL_CERT_FILE` to the CA file (verified on Linux).
+
 `OtelExporter` sends each record as one OTLP log record in an
 `ExportLogsServiceRequest` JSON body. The log body is the record's JSON as
 a string. The exporter supports JSON only: `build` returns an error for
@@ -208,7 +376,7 @@ when Redshift accepts the statement.
 
 `LambdaLogExporter`, `CloudWatchLogsExporter` and `DynamoDbExporter` write
 the `operationsByName` form of the record. `S3Exporter`,
-`OpenSearchExporter` and `RedshiftExporter` write the `operations` array.
+`OpenSearchExporter`, `ElasticExporter` and `RedshiftExporter` write the `operations` array.
 `AuroraExporter` stores the `operations` array in the `record_json` column.
 `SqsExporter`, `FirehoseExporter`, `EventBridgeExporter`, `FileExporter`,
 `HttpExporter` and `OtelExporter` write the `operations` array by default,
@@ -217,12 +385,12 @@ builder's `operations_format` method changes that. `DynamoDbExporter`
 truncates a record larger than 400,000 bytes by default. `AuroraExporter`,
 `FirehoseExporter` and `RedshiftExporter` each truncate a record larger
 than 1,000,000 bytes by default. `S3Exporter` truncates a record larger
-than 5,000,000 bytes by default. `OpenSearchExporter` truncates a record
-larger than 10,000,000 bytes by default. `FileExporter` and `HttpExporter`
-do not truncate unless you set `max_record_size_bytes`. `OtelExporter`
-truncates a record whose request body is larger than 1,000,000 bytes by
-default. Each other exporter truncates a record larger than 256,000 bytes
-by default.
+than 5,000,000 bytes by default. `OpenSearchExporter` and `ElasticExporter`
+each truncate a record larger than 10,000,000 bytes by default. `FileExporter`
+and `HttpExporter` do not truncate unless you set `max_record_size_bytes`.
+`OtelExporter` truncates a record whose request body is larger than
+1,000,000 bytes by default. Each other exporter truncates a record larger
+than 256,000 bytes by default.
 Truncation drops operation results first, then whole operations, then the
 input, then the output. A truncated record carries `truncated: true` and
 the counts of what it dropped.

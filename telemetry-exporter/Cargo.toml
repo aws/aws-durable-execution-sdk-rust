@@ -58,6 +58,13 @@ aurora = ["dep:aws-config", "dep:aws-sdk-rdsdata", "dep:aws-smithy-types"]
 cloudwatch-logs = ["dep:aws-config", "dep:aws-sdk-cloudwatchlogs", "dep:aws-smithy-types"]
 # Enables `DynamoDbExporter`.
 dynamodb = ["dep:aws-config", "dep:aws-sdk-dynamodb", "dep:aws-smithy-types"]
+# Enables `ElasticExporter`.
+elastic = [
+    "dep:aws-smithy-http-client",
+    "dep:aws-smithy-runtime-api",
+    "dep:aws-smithy-types",
+    "tokio/time",
+]
 # Enables `EventBridgeExporter`.
 eventbridge = ["dep:aws-config", "dep:aws-sdk-eventbridge", "dep:aws-smithy-types"]
 # Enables `FileExporter`. It uses the async file system calls and the
