@@ -185,14 +185,18 @@ builder methods:
 | Builder method | Default | Effect |
 | --- | --- | --- |
 | `index_name` | `durable-execution-telemetry` | The index to write to. |
-| `api_key` | Empty | Sends `Authorization: ApiKey <value>`. The value is the `encoded` field of the `POST /_security/api_key` response, the base64 form of `id:api_key`. An exporter with an empty key fails every export. |
+| `api_key` | Empty | Sends `Authorization: ApiKey <value>`. The value is the `encoded` field of the `POST /_security/api_key` response, the base64 form of `id:api_key`. |
 | `basic_auth` | API key | Sends HTTP basic authentication instead. |
-| `timeout_ms` | `10000` | Fails a request that does not finish in this time. |
+| `timeout` | 10 seconds | Fails a request that does not finish in this time. |
 | `max_record_size_bytes` | `10000000` | Truncates a larger record before sending. |
 
-The exporter does not create the index, a template or a lifecycle policy.
-Any status outside 200 to 299 is an export error that names the status and
-includes the first 500 characters of the response body.
+`build` returns an error when the endpoint has a query or a fragment, when
+neither `api_key` nor `basic_auth` sets a credential, or when the endpoint
+and the index name do not form a URL that starts with `http://` or
+`https://`. The exporter does not create the index, a template or a
+lifecycle policy. Any status outside 200 to 299 is an export error that
+names the status and includes the first 500 characters of the response
+body.
 
 **An index template is required before the first export.** The fields
 `input`, `output` and `operations[].result` hold arbitrary JSON. Elasticsearch
@@ -330,9 +334,8 @@ The API key or user needs the `index` (or `write`) privilege on the index. To
 let the first write create the index, it also needs `auto_configure` or
 `create_index`.
 
-An endpoint with a query or a fragment is an export error, and the exporter
-sends no request. The exporter percent-encodes `index_name` as one path
-segment, so `/`, `?` and `#` in it cannot change the request path.
+The exporter percent-encodes `index_name` as one path segment, so `/`, `?`
+and `#` in it cannot change the request path.
 
 `index_name` must be a regular index or an alias, not a data stream. A data
 stream accepts only `create` operations, so it rejects the overwrite-by-id

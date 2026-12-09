@@ -7,7 +7,7 @@ use aws_durable_execution_sdk::BoxError;
 use aws_smithy_types::base64;
 
 use crate::exporter::{ExportFuture, TelemetryExporter};
-use crate::http::{HttpSender, REDACTED};
+use crate::http::{HttpSender, REDACTED, check_request};
 use crate::record::TelemetryRecord;
 use crate::render::{OperationsFormat, render_json};
 
@@ -18,8 +18,8 @@ const DEFAULT_INDEX_NAME: &str = "durable-execution-telemetry";
 /// before it sends the record.
 const ELASTIC_DEFAULT_MAX_RECORD_SIZE_BYTES: usize = 10_000_000;
 
-/// The default request timeout, in milliseconds.
-const DEFAULT_TIMEOUT_MS: u64 = 10_000;
+/// The default request timeout.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The most characters of a response body that an error message includes.
 const MAX_ERROR_BODY_CHARS: usize = 500;
@@ -63,8 +63,8 @@ impl fmt::Debug for Auth {
 /// `id:api_key`, to [`api_key`](ElasticExporterBuilder::api_key). The
 /// exporter sends it as `Authorization: ApiKey <value>`.
 /// [`basic_auth`](ElasticExporterBuilder::basic_auth) sends HTTP basic
-/// authentication instead. An exporter with an empty API key fails every
-/// export. The exporter does not create the index or set its mapping.
+/// authentication instead. The exporter does not create the index or set
+/// its mapping.
 ///
 /// The endpoint must answer with a status from 200 to 299. Any other
 /// status is an export error that names the status and includes the first
@@ -79,8 +79,9 @@ impl fmt::Debug for Auth {
 /// let exporter = ElasticExporter::builder("https://my-deployment.es.us-east-1.aws.elastic.cloud")
 ///     .index_name("telemetry")
 ///     .api_key("VnVhQ2ZHY0JDZGJrUW0tZTVhT3g6dWkybHAyYXhUTm1zeWFrdzl0dk5udw==")
-///     .build();
+///     .build()?;
 /// # drop(exporter);
+/// # Ok::<(), aws_durable_execution_sdk::BoxError>(())
 /// ```
 pub struct ElasticExporter {
     endpoint: String,
@@ -96,7 +97,7 @@ pub struct ElasticExporterBuilder {
     endpoint: String,
     index_name: String,
     auth: Auth,
-    timeout_ms: u64,
+    timeout: Duration,
     max_record_size_bytes: usize,
 }
 
@@ -132,7 +133,7 @@ impl fmt::Debug for ElasticExporterBuilder {
             endpoint: _,
             index_name,
             auth,
-            timeout_ms,
+            timeout,
             max_record_size_bytes,
         } = self;
         formatter
@@ -140,7 +141,7 @@ impl fmt::Debug for ElasticExporterBuilder {
             .field("endpoint", &REDACTED)
             .field("index_name", index_name)
             .field("auth", auth)
-            .field("timeout_ms", timeout_ms)
+            .field("timeout", timeout)
             .field("max_record_size_bytes", max_record_size_bytes)
             .finish()
     }
@@ -153,53 +154,51 @@ impl ElasticExporter {
     ///
     /// The authentication is an API key, which is empty until
     /// [`api_key`](ElasticExporterBuilder::api_key) sets it.
+    /// [`build`](ElasticExporterBuilder::build) returns an error for an
+    /// empty API key.
     pub fn builder(endpoint: impl Into<String>) -> ElasticExporterBuilder {
         ElasticExporterBuilder {
             endpoint: endpoint.into(),
             index_name: DEFAULT_INDEX_NAME.to_owned(),
             auth: Auth::ApiKey(String::new()),
-            timeout_ms: DEFAULT_TIMEOUT_MS,
+            timeout: DEFAULT_TIMEOUT,
             max_record_size_bytes: ELASTIC_DEFAULT_MAX_RECORD_SIZE_BYTES,
         }
     }
 
     /// The URL of the document for `execution_arn`. The index name and the
-    /// id are each one encoded path segment. An endpoint with a query or a
-    /// fragment is an error, because the path would join the query.
-    fn document_url(&self, execution_arn: &str) -> Result<String, BoxError> {
-        if self.endpoint.contains(['?', '#']) {
-            return Err("ElasticExporter: the endpoint must not have a query or a fragment".into());
-        }
-        Ok(format!(
+    /// id are each one encoded path segment. `build` rejects an endpoint
+    /// with a query or a fragment. So the path here follows the authority
+    /// or the path of the endpoint.
+    fn document_url(&self, execution_arn: &str) -> String {
+        format!(
             "{}/{}/_doc/{}",
             self.endpoint,
             encode_uri_component(&self.index_name),
             encode_uri_component(execution_arn)
-        ))
+        )
     }
 
-    /// The value of the `Authorization` header.
-    fn authorization(&self) -> Result<String, BoxError> {
+    /// The value of the `Authorization` header. `build` rejects an empty
+    /// API key. So the key here is not empty.
+    fn authorization(&self) -> String {
         match &self.auth {
-            Auth::ApiKey(key) if key.is_empty() => Err("ElasticExporter: no API key is set".into()),
-            Auth::ApiKey(key) => Ok(format!("ApiKey {key}")),
-            Auth::Basic { username, password } => Ok(format!(
-                "Basic {}",
-                base64::encode(format!("{username}:{password}"))
-            )),
+            Auth::ApiKey(key) => format!("ApiKey {key}"),
+            Auth::Basic { username, password } => {
+                format!("Basic {}", base64::encode(format!("{username}:{password}")))
+            }
         }
     }
 
     /// Indexes `record` and checks the status.
     async fn index(&self, record: &TelemetryRecord) -> Result<(), BoxError> {
-        let authorization = self.authorization()?;
         // The scheduler truncated the record to the size of the Array
         // rendering. So the same format is rendered here.
         let body = render_json(record, OperationsFormat::Array)?;
-        let url = self.document_url(&record.execution_arn)?;
+        let url = self.document_url(&record.execution_arn);
         let headers = vec![
             ("Content-Type".to_owned(), "application/json".to_owned()),
-            ("Authorization".to_owned(), authorization),
+            ("Authorization".to_owned(), self.authorization()),
         ];
         let response = self
             .sender
@@ -271,9 +270,9 @@ impl ElasticExporterBuilder {
         self
     }
 
-    /// Sets the request timeout in milliseconds. The default is 10,000.
-    pub fn timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.timeout_ms = timeout_ms;
+    /// Sets the request timeout. The default is 10 seconds.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
         self
     }
 
@@ -285,18 +284,44 @@ impl ElasticExporterBuilder {
     }
 
     /// Builds the exporter.
-    pub fn build(self) -> ElasticExporter {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error in each of these cases:
+    ///
+    /// - The endpoint has a query or a fragment.
+    /// - The authentication is an API key and the key is empty.
+    /// - The document URL, which is the endpoint followed by the encoded
+    ///   index name, does not parse or does not start with `http://` or
+    ///   `https://`.
+    pub fn build(self) -> Result<ElasticExporter, BoxError> {
+        // The exporter appends the document path to the endpoint. After a
+        // query or a fragment, that path would be part of the query or the
+        // fragment. So the request would not name the document.
+        if self.endpoint.contains(['?', '#']) {
+            return Err("ElasticExporter: the endpoint must not have a query or a fragment".into());
+        }
+        if matches!(&self.auth, Auth::ApiKey(key) if key.is_empty()) {
+            return Err("ElasticExporter: no API key is set".into());
+        }
         let endpoint = match self.endpoint.strip_suffix('/') {
             Some(trimmed) => trimmed.to_owned(),
             None => self.endpoint,
         };
-        ElasticExporter {
+        let exporter = ElasticExporter {
             endpoint,
             index_name: self.index_name,
             auth: self.auth,
             max_record_size_bytes: self.max_record_size_bytes,
-            sender: HttpSender::new(Duration::from_millis(self.timeout_ms)),
-        }
+            sender: HttpSender::new(self.timeout),
+        };
+        // The document URL of each record is this URL followed by the
+        // percent-encoded document id. The encoded id holds only characters
+        // that are valid in a URL. So when this URL is valid, the URL of
+        // each record is valid.
+        check_request("PUT", &exporter.document_url(""), &[])
+            .map_err(|error| format!("ElasticExporter: {error}"))?;
+        Ok(exporter)
     }
 }
 
@@ -360,10 +385,11 @@ mod tests {
 
     #[test]
     fn defaults_match_the_documented_values() {
-        let exporter = ElasticExporter::builder("https://x.example").build();
+        let builder = ElasticExporter::builder("https://x.example");
+        assert_eq!(builder.auth, Auth::ApiKey(String::new()));
+        let exporter = builder.api_key("abc").build().expect("built");
         assert_eq!(exporter.endpoint, "https://x.example");
         assert_eq!(exporter.index_name, "durable-execution-telemetry");
-        assert_eq!(exporter.auth, Auth::ApiKey(String::new()));
         assert_eq!(exporter.sender.timeout(), Duration::from_secs(10));
         assert_eq!(exporter.max_record_size_bytes(), Some(10_000_000));
         assert_eq!(exporter.operations_format(), OperationsFormat::Array);
@@ -375,9 +401,10 @@ mod tests {
         let exporter = ElasticExporter::builder("https://x.example/")
             .index_name("idx")
             .basic_auth("user", &password)
-            .timeout_ms(250)
+            .timeout(Duration::from_millis(250))
             .max_record_size_bytes(99)
-            .build();
+            .build()
+            .expect("built");
         assert_eq!(exporter.endpoint, "https://x.example");
         assert_eq!(exporter.index_name, "idx");
         assert_eq!(
@@ -397,13 +424,17 @@ mod tests {
         let exporter = ElasticExporter::builder("https://x.example")
             .basic_auth("user", &password)
             .api_key("abc")
-            .build();
+            .build()
+            .expect("built");
         assert_eq!(exporter.auth, Auth::ApiKey("abc".to_owned()));
     }
 
     #[test]
     fn only_one_trailing_slash_is_removed() {
-        let exporter = ElasticExporter::builder("https://x.example//").build();
+        let exporter = ElasticExporter::builder("https://x.example//")
+            .api_key("abc")
+            .build()
+            .expect("built");
         assert_eq!(exporter.endpoint, "https://x.example/");
     }
 
@@ -412,7 +443,8 @@ mod tests {
         let key = secret();
         let exporter = ElasticExporter::builder("https://x.example")
             .api_key(&key)
-            .build();
+            .build()
+            .expect("built");
         let text = format!("{exporter:?}");
         assert!(text.contains("ApiKey"), "{text}");
         assert!(!text.contains(&key), "{text}");
@@ -420,7 +452,8 @@ mod tests {
         let password = secret();
         let exporter = ElasticExporter::builder("https://x.example")
             .basic_auth("user", &password)
-            .build();
+            .build()
+            .expect("built");
         let text = format!("{exporter:?}");
         assert!(text.contains("user"), "{text}");
         assert!(!text.contains(&password), "{text}");
@@ -430,9 +463,11 @@ mod tests {
     fn the_document_url_encodes_the_execution_arn() {
         let exporter = ElasticExporter::builder("https://x.example/")
             .index_name("idx")
-            .build();
+            .api_key("abc")
+            .build()
+            .expect("built");
         assert_eq!(
-            exporter.document_url(ARN).expect("url"),
+            exporter.document_url(ARN),
             format!("https://x.example/idx/_doc/{ENCODED_ARN}")
         );
     }
@@ -441,9 +476,11 @@ mod tests {
     fn the_document_url_encodes_the_index_name_as_one_segment() {
         let exporter = ElasticExporter::builder("https://x.example")
             .index_name("a/b?c#d")
-            .build();
+            .api_key("abc")
+            .build()
+            .expect("built");
         assert_eq!(
-            exporter.document_url("e").expect("url"),
+            exporter.document_url("e"),
             "https://x.example/a%2Fb%3Fc%23d/_doc/e"
         );
     }
@@ -452,14 +489,18 @@ mod tests {
     fn debug_output_omits_the_endpoint() {
         let key = secret();
         let password = secret();
-        let endpoint = "https://user:url-secret@x.example/?token=query-secret";
+        let with_query =
+            ElasticExporter::builder("https://user:url-secret@x.example/?token=query-secret")
+                .api_key(&key);
+        let with_query_text = format!("{with_query:?}");
+        let endpoint = "https://user:url-secret@x.example/";
         let builder = ElasticExporter::builder(endpoint).api_key(&key);
         let builder_text = format!("{builder:?}");
-        let exporter_text = format!("{:?}", builder.build());
+        let exporter_text = format!("{:?}", builder.build().expect("built"));
         let basic = ElasticExporter::builder(endpoint).basic_auth("user", &password);
         let basic_builder_text = format!("{basic:?}");
-        let basic_text = format!("{basic_builder_text}{:?}", basic.build());
-        for text in [builder_text, exporter_text, basic_text] {
+        let basic_text = format!("{basic_builder_text}{:?}", basic.build().expect("built"));
+        for text in [with_query_text, builder_text, exporter_text, basic_text] {
             assert!(
                 text.contains(r#"endpoint: "<redacted>""#),
                 "Debug output should show the redacted endpoint"
@@ -473,13 +514,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn an_endpoint_with_a_query_or_fragment_is_an_export_error_and_sends_nothing() {
+    #[test]
+    fn an_endpoint_with_a_query_or_fragment_is_a_build_error() {
         for endpoint in ["http://127.0.0.1:1?x=1", "http://127.0.0.1:1#f"] {
-            let exporter = ElasticExporter::builder(endpoint).api_key("abc").build();
-            let error = exporter
-                .export(&record(vec![]))
-                .await
+            let error = ElasticExporter::builder(endpoint)
+                .api_key("abc")
+                .build()
                 .expect_err("bad endpoint");
             assert_eq!(
                 error.to_string(),
@@ -488,13 +528,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_endpoint_that_does_not_parse_is_a_build_error() {
+        let error = ElasticExporter::builder("my-deployment.es.us-east-1.aws.elastic.cloud")
+            .api_key("abc")
+            .build()
+            .expect_err("no scheme");
+        let text = error.to_string();
+        assert!(text.starts_with("ElasticExporter: invalid URL: "), "{text}");
+    }
+
+    #[test]
+    fn an_endpoint_without_an_http_scheme_is_a_build_error() {
+        let error = ElasticExporter::builder("htps://x.example")
+            .api_key("abc")
+            .build()
+            .expect_err("misspelled scheme");
+        assert_eq!(
+            error.to_string(),
+            "ElasticExporter: invalid URL: the URL must start with http:// or https://"
+        );
+    }
+
     #[tokio::test]
     async fn an_index_name_with_reserved_characters_cannot_change_the_path() {
         let (url, server) = serve_once(ok("{}")).await;
         let exporter = ElasticExporter::builder(endpoint_of(&url))
             .index_name("a/b?c#d")
             .api_key("abc")
-            .build();
+            .build()
+            .expect("built");
         let mut execution = record(vec![]);
         execution.execution_arn = "e".to_owned();
         exporter.export(&execution).await.expect("exported");
@@ -520,7 +583,8 @@ mod tests {
         let exporter = ElasticExporter::builder(endpoint_of(&url))
             .index_name("idx")
             .api_key(&key)
-            .build();
+            .build()
+            .expect("built");
         let mut execution = record(vec![op("fetch", "SUCCEEDED")]);
         execution.execution_arn = ARN.to_owned();
         exporter.export(&execution).await.expect("exported");
@@ -549,7 +613,8 @@ mod tests {
         let password = secret();
         let exporter = ElasticExporter::builder(endpoint_of(&url))
             .basic_auth("user", &password)
-            .build();
+            .build()
+            .expect("built");
         exporter
             .export(&record(vec![op("fetch", "SUCCEEDED")]))
             .await
@@ -566,14 +631,15 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn an_empty_api_key_is_an_export_error_and_sends_nothing() {
-        let exporter = ElasticExporter::builder("http://127.0.0.1:1").build();
-        let error = exporter
-            .export(&record(vec![]))
-            .await
-            .expect_err("no API key");
-        assert_eq!(error.to_string(), "ElasticExporter: no API key is set");
+    #[test]
+    fn an_empty_api_key_is_a_build_error() {
+        for builder in [
+            ElasticExporter::builder("https://x.example"),
+            ElasticExporter::builder("https://x.example").api_key(""),
+        ] {
+            let error = builder.build().expect_err("no API key");
+            assert_eq!(error.to_string(), "ElasticExporter: no API key is set");
+        }
     }
 
     #[tokio::test]
@@ -582,7 +648,8 @@ mod tests {
         let (url, _server) = serve_once(reply(403, "Forbidden", &body)).await;
         let exporter = ElasticExporter::builder(endpoint_of(&url))
             .api_key(secret())
-            .build();
+            .build()
+            .expect("built");
         let error = exporter
             .export(&record(vec![]))
             .await
@@ -601,7 +668,8 @@ mod tests {
         let (url, _server) = serve_once(reply(500, "Internal Server Error", "")).await;
         let exporter = ElasticExporter::builder(endpoint_of(&url))
             .api_key(secret())
-            .build();
+            .build()
+            .expect("built");
         let error = exporter
             .export(&record(vec![]))
             .await
@@ -617,15 +685,16 @@ mod tests {
         let (url, _server) = serve_once(Reply::Silent).await;
         let exporter = ElasticExporter::builder(endpoint_of(&url))
             .api_key(secret())
-            .timeout_ms(50)
-            .build();
+            .timeout(Duration::from_millis(50))
+            .build()
+            .expect("built");
         let error = exporter
             .export(&record(vec![]))
             .await
             .expect_err("times out");
         assert_eq!(
             error.to_string(),
-            "ElasticExporter: request timed out after 50 ms"
+            "ElasticExporter: request timed out after 50ms"
         );
     }
 }
