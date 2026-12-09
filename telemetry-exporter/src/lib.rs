@@ -68,7 +68,12 @@ mod config;
 mod contain;
 mod exporter;
 mod exporters;
-#[cfg(any(feature = "elastic", feature = "http", feature = "opensearch", feature = "otel"))]
+#[cfg(any(
+    feature = "elastic",
+    feature = "http",
+    feature = "opensearch",
+    feature = "otel"
+))]
 mod http;
 mod plugin;
 mod record;
