@@ -59,7 +59,12 @@ cloudwatch-logs = ["dep:aws-config", "dep:aws-sdk-cloudwatchlogs", "dep:aws-smit
 # Enables `DynamoDbExporter`.
 dynamodb = ["dep:aws-config", "dep:aws-sdk-dynamodb", "dep:aws-smithy-types"]
 # Enables `ElasticExporter`.
-elastic = ["http-client"]
+elastic = [
+    "dep:aws-smithy-http-client",
+    "dep:aws-smithy-runtime-api",
+    "dep:aws-smithy-types",
+    "tokio/time",
+]
 # Enables `EventBridgeExporter`.
 eventbridge = ["dep:aws-config", "dep:aws-sdk-eventbridge", "dep:aws-smithy-types"]
 # Enables `FileExporter`. It uses the async file system calls and the
@@ -67,23 +72,28 @@ eventbridge = ["dep:aws-config", "dep:aws-sdk-eventbridge", "dep:aws-smithy-type
 file = ["tokio/fs", "tokio/io-util"]
 # Enables `FirehoseExporter`.
 firehose = ["dep:aws-config", "dep:aws-sdk-firehose", "dep:aws-smithy-types"]
-# Enables `HttpExporter`.
-http = ["http-client"]
+# Enables `HttpExporter`. The four entries enable what the private HTTP
+# sender in `src/http.rs` uses. The feature of each exporter that sends HTTP
+# requests lists them. The gate on `mod http` in `src/lib.rs` lists that
+# exporter's feature.
+http = [
+    "dep:aws-smithy-http-client",
+    "dep:aws-smithy-runtime-api",
+    "dep:aws-smithy-types",
+    "tokio/time",
+]
 # Enables `OpenSearchExporter`.
 opensearch = [
-    "http-client",
     "dep:aws-config",
     "dep:aws-credential-types",
     "dep:aws-sigv4",
+    "dep:aws-smithy-http-client",
+    "dep:aws-smithy-runtime-api",
+    "dep:aws-smithy-types",
+    "tokio/time",
 ]
 # Enables `OtelExporter`.
-otel = ["http-client"]
-# Enables the crates that the private HTTP sender in `src/http.rs` uses. It
-# is not part of the public API, and alone it compiles no exporter and no
-# sender. The feature of an exporter that sends HTTP requests lists this
-# feature. The gate on `mod http` in `src/lib.rs` lists that exporter's
-# feature.
-http-client = [
+otel = [
     "dep:aws-smithy-http-client",
     "dep:aws-smithy-runtime-api",
     "dep:aws-smithy-types",

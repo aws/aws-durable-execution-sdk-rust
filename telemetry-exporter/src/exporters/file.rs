@@ -45,14 +45,14 @@ pub enum FileMode {
 ///     DurableExecutionTelemetry, FileExporter, FileMode,
 /// };
 ///
+/// let exporter = FileExporter::builder("/mnt/efs/telemetry")
+///     .mode(FileMode::Json)
+///     .build()?;
 /// let telemetry = DurableExecutionTelemetry::builder()
-///     .exporter(
-///         FileExporter::builder("/mnt/efs/telemetry")
-///             .mode(FileMode::Json)
-///             .build(),
-///     )
+///     .exporter(exporter)
 ///     .build();
 /// # drop(telemetry);
+/// # Ok::<(), aws_durable_execution_sdk::BoxError>(())
 /// ```
 #[derive(Debug)]
 pub struct FileExporter {
@@ -210,14 +210,19 @@ impl FileExporterBuilder {
     }
 
     /// Builds the exporter.
-    pub fn build(self) -> FileExporter {
-        FileExporter {
+    ///
+    /// # Errors
+    ///
+    /// This version returns no error. The return type is a `Result` so
+    /// that a later version can check the configuration here.
+    pub fn build(self) -> Result<FileExporter, BoxError> {
+        Ok(FileExporter {
             directory: self.directory,
             mode: self.mode,
             operations_format: self.operations_format,
             max_record_size_bytes: self.max_record_size_bytes,
             directory_created: tokio::sync::OnceCell::new(),
-        }
+        })
     }
 }
 
@@ -240,6 +245,7 @@ impl TelemetryExporter for FileExporter {
     clippy::indexing_slicing,
     reason = "test assertions on known JSON keys"
 )]
+#[expect(clippy::expect_used, reason = "a test fails by panicking")]
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -295,7 +301,7 @@ mod tests {
     #[tokio::test]
     async fn ndjson_appends_one_line_per_record_to_the_file_of_the_day() {
         let dir = TempDir::new();
-        let exporter = FileExporter::builder(&dir.0).build();
+        let exporter = FileExporter::builder(&dir.0).build().expect("built");
         let mut second = record(vec![op("b", "FAILED")]);
         second.execution_arn = "arn2".to_owned();
         assert!(
@@ -318,7 +324,7 @@ mod tests {
     #[tokio::test]
     async fn ndjson_starts_a_file_for_each_date() {
         let dir = TempDir::new();
-        let exporter = FileExporter::builder(&dir.0).build();
+        let exporter = FileExporter::builder(&dir.0).build().expect("built");
         let mut next_day = record(Vec::new());
         next_day.emitted_at = "2026-01-02T00:00:00.000Z".to_owned();
         assert!(exporter.export(&record(Vec::new())).await.is_ok());
@@ -330,7 +336,7 @@ mod tests {
     async fn the_directory_is_created_with_its_parents() {
         let dir = TempDir::new();
         let nested = dir.0.join("a").join("b");
-        let exporter = FileExporter::builder(&nested).build();
+        let exporter = FileExporter::builder(&nested).build().expect("built");
         assert!(exporter.export(&record(Vec::new())).await.is_ok());
         assert!(nested.join("2026-01-01.ndjson").is_file());
     }
@@ -340,7 +346,7 @@ mod tests {
         let dir = TempDir::new();
         assert!(std::fs::create_dir_all(&dir.0).is_ok());
         assert!(std::fs::write(dir.0.join("other.txt"), "x").is_ok());
-        let exporter = FileExporter::builder(&dir.0).build();
+        let exporter = FileExporter::builder(&dir.0).build().expect("built");
         assert!(exporter.export(&record(Vec::new())).await.is_ok());
         assert_eq!(dir.read("other.txt"), "x");
     }
@@ -348,7 +354,10 @@ mod tests {
     #[tokio::test]
     async fn json_mode_writes_indented_json_and_replaces_the_file() {
         let dir = TempDir::new();
-        let exporter = FileExporter::builder(&dir.0).mode(FileMode::Json).build();
+        let exporter = FileExporter::builder(&dir.0)
+            .mode(FileMode::Json)
+            .build()
+            .expect("built");
         let mut running = record(Vec::new());
         running.execution_name = Some("my exec/1".to_owned());
         let mut done = running.clone();
@@ -367,7 +376,10 @@ mod tests {
     #[tokio::test]
     async fn json_mode_names_an_unnamed_execution_by_its_arn() {
         let dir = TempDir::new();
-        let exporter = FileExporter::builder(&dir.0).mode(FileMode::Json).build();
+        let exporter = FileExporter::builder(&dir.0)
+            .mode(FileMode::Json)
+            .build()
+            .expect("built");
         let mut unnamed = record(Vec::new());
         unnamed.execution_name = None;
         unnamed.execution_arn =
@@ -392,7 +404,8 @@ mod tests {
         let dir = TempDir::new();
         let by_name = FileExporter::builder(&dir.0)
             .operations_format(OperationsFormat::ByName)
-            .build();
+            .build()
+            .expect("built");
         assert!(
             by_name
                 .export(&record(vec![op("a", "SUCCEEDED")]))
@@ -407,7 +420,8 @@ mod tests {
         let both = FileExporter::builder(&dir.0)
             .mode(FileMode::Json)
             .operations_format(OperationsFormat::Both)
-            .build();
+            .build()
+            .expect("built");
         assert!(
             both.export(&record(vec![op("a", "SUCCEEDED")]))
                 .await
@@ -424,7 +438,9 @@ mod tests {
         assert!(std::fs::create_dir_all(&dir.0).is_ok());
         let blocker = dir.0.join("blocker");
         assert!(std::fs::write(&blocker, "x").is_ok());
-        let exporter = FileExporter::builder(blocker.join("sub")).build();
+        let exporter = FileExporter::builder(blocker.join("sub"))
+            .build()
+            .expect("built");
         let error = exporter
             .export(&record(Vec::new()))
             .await
@@ -441,7 +457,7 @@ mod tests {
     async fn a_file_that_cannot_be_opened_names_the_path() {
         let dir = TempDir::new();
         assert!(std::fs::create_dir_all(dir.0.join("2026-01-01.ndjson")).is_ok());
-        let exporter = FileExporter::builder(&dir.0).build();
+        let exporter = FileExporter::builder(&dir.0).build().expect("built");
         let error = exporter
             .export(&record(Vec::new()))
             .await
@@ -460,7 +476,7 @@ mod tests {
         // Every write to /dev/full fails with "no space left on device".
         let link = dir.0.join("2026-01-01.ndjson");
         assert!(std::os::unix::fs::symlink("/dev/full", link).is_ok());
-        let exporter = FileExporter::builder(&dir.0).build();
+        let exporter = FileExporter::builder(&dir.0).build().expect("built");
         let error = exporter
             .export(&record(Vec::new()))
             .await
@@ -474,7 +490,7 @@ mod tests {
     #[tokio::test]
     async fn a_line_over_the_default_buffer_cap_is_appended_whole() {
         let dir = TempDir::new();
-        let exporter = FileExporter::builder(&dir.0).build();
+        let exporter = FileExporter::builder(&dir.0).build().expect("built");
         let mut big = record(Vec::new());
         big.output = Some(json!("x".repeat(3 * 1024 * 1024)));
         assert!(exporter.export(&big).await.is_ok());
@@ -487,7 +503,10 @@ mod tests {
     async fn a_file_that_cannot_be_written_names_the_path() {
         let dir = TempDir::new();
         assert!(std::fs::create_dir_all(dir.0.join("exec.json")).is_ok());
-        let exporter = FileExporter::builder(&dir.0).mode(FileMode::Json).build();
+        let exporter = FileExporter::builder(&dir.0)
+            .mode(FileMode::Json)
+            .build()
+            .expect("built");
         let error = exporter
             .export(&record(Vec::new()))
             .await
@@ -501,7 +520,7 @@ mod tests {
     #[tokio::test]
     async fn an_emitted_at_without_a_date_fails_the_export() {
         let dir = TempDir::new();
-        let exporter = FileExporter::builder(&dir.0).build();
+        let exporter = FileExporter::builder(&dir.0).build().expect("built");
         let mut short = record(Vec::new());
         short.emitted_at = "2026".to_owned();
         let error = exporter
@@ -516,13 +535,15 @@ mod tests {
 
     #[tokio::test]
     async fn flush_succeeds() {
-        let exporter = FileExporter::builder(std::env::temp_dir()).build();
+        let exporter = FileExporter::builder(std::env::temp_dir())
+            .build()
+            .expect("built");
         assert!(exporter.flush().await.is_ok());
     }
 
     #[test]
     fn the_defaults_are_no_limit_and_the_array_form() {
-        let exporter = FileExporter::builder("dir").build();
+        let exporter = FileExporter::builder("dir").build().expect("built");
         assert_eq!(exporter.max_record_size_bytes(), None);
         assert_eq!(exporter.operations_format(), OperationsFormat::Array);
         assert_eq!(exporter.mode, FileMode::Ndjson);
@@ -533,7 +554,8 @@ mod tests {
         let exporter = FileExporter::builder("dir")
             .max_record_size_bytes(10)
             .operations_format(OperationsFormat::ByName)
-            .build();
+            .build()
+            .expect("built");
         assert_eq!(exporter.max_record_size_bytes(), Some(10));
         assert_eq!(exporter.operations_format(), OperationsFormat::ByName);
     }

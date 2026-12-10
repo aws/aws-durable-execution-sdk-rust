@@ -13,7 +13,7 @@ use aws_smithy_types::base64;
 use aws_smithy_types::error::display::DisplayErrorContext;
 
 use crate::exporter::{ExportFuture, TelemetryExporter};
-use crate::http::{HttpSender, REDACTED};
+use crate::http::{HttpSender, REDACTED, check_request};
 use crate::record::TelemetryRecord;
 use crate::render::{OperationsFormat, render_json};
 
@@ -24,8 +24,8 @@ const DEFAULT_INDEX_NAME: &str = "durable-execution-telemetry";
 /// before it sends the record.
 const OPENSEARCH_DEFAULT_MAX_RECORD_SIZE_BYTES: usize = 10_000_000;
 
-/// The default request timeout, in milliseconds.
-const DEFAULT_TIMEOUT_MS: u64 = 10_000;
+/// The default request timeout.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The most characters of a response body that an error message includes.
 const MAX_ERROR_BODY_CHARS: usize = 500;
@@ -82,8 +82,9 @@ impl fmt::Debug for Auth {
 /// let exporter = OpenSearchExporter::builder("https://my-domain.us-east-1.es.amazonaws.com")
 ///     .index_name("telemetry")
 ///     .region("us-east-1")
-///     .build();
+///     .build()?;
 /// # drop(exporter);
+/// # Ok::<(), aws_durable_execution_sdk::BoxError>(())
 /// ```
 pub struct OpenSearchExporter {
     endpoint: String,
@@ -102,7 +103,7 @@ pub struct OpenSearchExporterBuilder {
     index_name: String,
     region: Option<String>,
     auth: Auth,
-    timeout_ms: u64,
+    timeout: Duration,
     max_record_size_bytes: usize,
 }
 
@@ -143,7 +144,7 @@ impl fmt::Debug for OpenSearchExporterBuilder {
             index_name,
             region,
             auth,
-            timeout_ms,
+            timeout,
             max_record_size_bytes,
         } = self;
         formatter
@@ -152,7 +153,7 @@ impl fmt::Debug for OpenSearchExporterBuilder {
             .field("index_name", index_name)
             .field("region", region)
             .field("auth", auth)
-            .field("timeout_ms", timeout_ms)
+            .field("timeout", timeout)
             .field("max_record_size_bytes", max_record_size_bytes)
             .finish()
     }
@@ -168,7 +169,7 @@ impl OpenSearchExporter {
             index_name: DEFAULT_INDEX_NAME.to_owned(),
             region: None,
             auth: Auth::SigV4,
-            timeout_ms: DEFAULT_TIMEOUT_MS,
+            timeout: DEFAULT_TIMEOUT,
             max_record_size_bytes: OPENSEARCH_DEFAULT_MAX_RECORD_SIZE_BYTES,
         }
     }
@@ -357,9 +358,9 @@ impl OpenSearchExporterBuilder {
         self
     }
 
-    /// Sets the request timeout in milliseconds. The default is 10,000.
-    pub fn timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.timeout_ms = timeout_ms;
+    /// Sets the request timeout. The default is 10 seconds.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
         self
     }
 
@@ -371,20 +372,33 @@ impl OpenSearchExporterBuilder {
     }
 
     /// Builds the exporter.
-    pub fn build(self) -> OpenSearchExporter {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the document URL, which is the endpoint
+    /// followed by the index name, does not parse or does not start with
+    /// `http://` or `https://`.
+    pub fn build(self) -> Result<OpenSearchExporter, BoxError> {
         let endpoint = match self.endpoint.strip_suffix('/') {
             Some(trimmed) => trimmed.to_owned(),
             None => self.endpoint,
         };
-        OpenSearchExporter {
+        let exporter = OpenSearchExporter {
             endpoint,
             index_name: self.index_name,
             region: self.region,
             auth: self.auth,
             max_record_size_bytes: self.max_record_size_bytes,
-            sender: HttpSender::new(Duration::from_millis(self.timeout_ms)),
+            sender: HttpSender::new(self.timeout),
             config: tokio::sync::OnceCell::new(),
-        }
+        };
+        // The document URL of each record is this URL followed by the
+        // percent-encoded document id. The encoded id holds only characters
+        // that are valid in a URL. So when this URL is valid, the URL of
+        // each record is valid.
+        check_request("PUT", &exporter.document_url(""), &[])
+            .map_err(|error| format!("OpenSearchExporter: {error}"))?;
+        Ok(exporter)
     }
 }
 
@@ -476,8 +490,46 @@ mod tests {
     }
 
     #[test]
+    fn an_endpoint_that_does_not_parse_is_a_build_error() {
+        let error = OpenSearchExporter::builder("my-domain.us-east-1.es.amazonaws.com")
+            .build()
+            .expect_err("no scheme");
+        let text = error.to_string();
+        assert!(
+            text.starts_with("OpenSearchExporter: invalid URL: "),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_endpoint_without_an_http_scheme_is_a_build_error() {
+        let error = OpenSearchExporter::builder("htps://x.example")
+            .build()
+            .expect_err("misspelled scheme");
+        assert_eq!(
+            error.to_string(),
+            "OpenSearchExporter: invalid URL: the URL must start with http:// or https://"
+        );
+    }
+
+    #[test]
+    fn an_index_name_that_makes_the_url_invalid_is_a_build_error() {
+        let error = OpenSearchExporter::builder("https://x.example")
+            .index_name("my index")
+            .build()
+            .expect_err("space in the index name");
+        let text = error.to_string();
+        assert!(
+            text.starts_with("OpenSearchExporter: invalid URL: "),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn defaults_match_the_documented_values() {
-        let exporter = OpenSearchExporter::builder("https://x.example").build();
+        let exporter = OpenSearchExporter::builder("https://x.example")
+            .build()
+            .expect("built");
         assert_eq!(exporter.endpoint, "https://x.example");
         assert_eq!(exporter.index_name, "durable-execution-telemetry");
         assert_eq!(exporter.region, None);
@@ -494,9 +546,10 @@ mod tests {
             .index_name("idx")
             .region("eu-west-1")
             .basic_auth("user", &password)
-            .timeout_ms(250)
+            .timeout(Duration::from_millis(250))
             .max_record_size_bytes(99)
-            .build();
+            .build()
+            .expect("built");
         assert_eq!(exporter.endpoint, "https://x.example");
         assert_eq!(exporter.index_name, "idx");
         assert_eq!(exporter.region.as_deref(), Some("eu-west-1"));
@@ -522,7 +575,9 @@ mod tests {
 
     #[test]
     fn only_one_trailing_slash_is_removed() {
-        let exporter = OpenSearchExporter::builder("https://x.example//").build();
+        let exporter = OpenSearchExporter::builder("https://x.example//")
+            .build()
+            .expect("built");
         assert_eq!(exporter.endpoint, "https://x.example/");
     }
 
@@ -531,7 +586,8 @@ mod tests {
         let password = password();
         let exporter = OpenSearchExporter::builder("https://x.example")
             .basic_auth("user", &password)
-            .build();
+            .build()
+            .expect("built");
         let text = format!("{exporter:?}");
         assert!(text.contains("user"), "{text}");
         assert!(!text.contains(&password), "{text}");
@@ -549,7 +605,7 @@ mod tests {
         assert!(!builder_text.contains("url-secret"), "{builder_text}");
         assert!(!builder_text.contains("x.example"), "{builder_text}");
 
-        let exporter = builder.build();
+        let exporter = builder.build().expect("built");
         let exporter_text = format!("{exporter:?}");
         assert!(
             exporter_text.contains(r#"endpoint: "<redacted>""#),
@@ -563,7 +619,8 @@ mod tests {
     fn the_document_url_encodes_the_execution_arn() {
         let exporter = OpenSearchExporter::builder("https://x.example/")
             .index_name("idx")
-            .build();
+            .build()
+            .expect("built");
         assert_eq!(
             exporter.document_url(ARN),
             format!("https://x.example/idx/_doc/{ENCODED_ARN}")
@@ -638,7 +695,8 @@ mod tests {
         let exporter = OpenSearchExporter::builder(endpoint_of(&url))
             .index_name("idx")
             .basic_auth("user", &password)
-            .build();
+            .build()
+            .expect("built");
         let mut execution = record(vec![op("fetch", "SUCCEEDED")]);
         execution.execution_arn = ARN.to_owned();
         exporter.export(&execution).await.expect("exported");
@@ -670,7 +728,9 @@ mod tests {
     async fn signs_the_request_with_sigv4_by_default() {
         let (url, server) = serve_once(reply(201, "Created", "")).await;
         let exporter = with_config(
-            OpenSearchExporter::builder(endpoint_of(&url)).build(),
+            OpenSearchExporter::builder(endpoint_of(&url))
+                .build()
+                .expect("built"),
             signing_config(),
         );
         exporter
@@ -701,7 +761,8 @@ mod tests {
         let (url, _server) = serve_once(reply(403, "Forbidden", &body)).await;
         let exporter = OpenSearchExporter::builder(endpoint_of(&url))
             .basic_auth("u", password())
-            .build();
+            .build()
+            .expect("built");
         let error = exporter
             .export(&record(vec![]))
             .await
@@ -720,7 +781,8 @@ mod tests {
         let (url, _server) = serve_once(reply(500, "Internal Server Error", "")).await;
         let exporter = OpenSearchExporter::builder(endpoint_of(&url))
             .basic_auth("u", password())
-            .build();
+            .build()
+            .expect("built");
         let error = exporter
             .export(&record(vec![]))
             .await
@@ -736,15 +798,16 @@ mod tests {
         let (url, _server) = serve_once(Reply::Silent).await;
         let exporter = OpenSearchExporter::builder(endpoint_of(&url))
             .basic_auth("u", password())
-            .timeout_ms(50)
-            .build();
+            .timeout(Duration::from_millis(50))
+            .build()
+            .expect("built");
         let error = exporter
             .export(&record(vec![]))
             .await
             .expect_err("times out");
         assert_eq!(
             error.to_string(),
-            "OpenSearchExporter: request timed out after 50 ms"
+            "OpenSearchExporter: request timed out after 50ms"
         );
     }
 
@@ -753,7 +816,12 @@ mod tests {
         let config = SdkConfig::builder()
             .credentials_provider(SharedCredentialsProvider::new(credentials()))
             .build();
-        let exporter = with_config(OpenSearchExporter::builder("http://x").build(), config);
+        let exporter = with_config(
+            OpenSearchExporter::builder("http://x")
+                .build()
+                .expect("built"),
+            config,
+        );
         let error = exporter
             .export(&record(vec![]))
             .await
@@ -769,7 +837,12 @@ mod tests {
         let config = SdkConfig::builder()
             .region(Region::new("us-east-1"))
             .build();
-        let exporter = with_config(OpenSearchExporter::builder("http://x").build(), config);
+        let exporter = with_config(
+            OpenSearchExporter::builder("http://x")
+                .build()
+                .expect("built"),
+            config,
+        );
         let error = exporter
             .export(&record(vec![]))
             .await
@@ -798,7 +871,12 @@ mod tests {
             .region(Region::new("us-east-1"))
             .credentials_provider(SharedCredentialsProvider::new(FailingCredentials))
             .build();
-        let exporter = with_config(OpenSearchExporter::builder("http://x").build(), config);
+        let exporter = with_config(
+            OpenSearchExporter::builder("http://x")
+                .build()
+                .expect("built"),
+            config,
+        );
         let error = exporter
             .export(&record(vec![]))
             .await

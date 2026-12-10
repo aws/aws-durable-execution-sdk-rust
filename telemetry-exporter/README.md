@@ -77,6 +77,31 @@ enable its feature:
 aws-durable-execution-sdk-telemetry-exporter = { path = "...", features = ["aurora", "cloudwatch-logs", "dynamodb", "elastic", "eventbridge", "file", "firehose", "http", "opensearch", "otel", "redshift", "s3", "sqs"] }
 ```
 
+The `build` method of each exporter builder returns `Result<_, BoxError>`.
+`build` returns an error when it can tell from the configuration alone that
+every export would fail. It makes no network call. A function passes the
+error up with `?`:
+
+```rust,no_run
+# #[cfg(feature = "http")]
+# {
+use std::time::Duration;
+
+use aws_durable_execution_sdk as durable;
+use aws_durable_execution_sdk_telemetry_exporter::{
+    DurableExecutionTelemetry, HttpExporter,
+};
+
+fn telemetry() -> Result<DurableExecutionTelemetry, durable::BoxError> {
+    let exporter = HttpExporter::builder("https://example.com/telemetry")
+        .header("Authorization", "Bearer token")
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    Ok(DurableExecutionTelemetry::builder().exporter(exporter).build())
+}
+# }
+```
+
 `DynamoDbExporter` writes each record as one item. The item has the
 attributes of the record and a partition key attribute (`pk`), which holds
 the execution ARN. It also has a sort key attribute (`sk`), which holds the
@@ -99,17 +124,17 @@ creates the directory and its parents before the first write.
 ```rust,no_run
 # #[cfg(feature = "file")]
 # {
+use aws_durable_execution_sdk as durable;
 use aws_durable_execution_sdk_telemetry_exporter::{
     DurableExecutionTelemetry, FileExporter, FileMode,
 };
 
-let telemetry = DurableExecutionTelemetry::builder()
-    .exporter(
-        FileExporter::builder("/mnt/efs/telemetry")
-            .mode(FileMode::Json)
-            .build(),
-    )
-    .build();
+fn telemetry() -> Result<DurableExecutionTelemetry, durable::BoxError> {
+    let exporter = FileExporter::builder("/mnt/efs/telemetry")
+        .mode(FileMode::Json)
+        .build()?;
+    Ok(DurableExecutionTelemetry::builder().exporter(exporter).build())
+}
 # }
 ```
 
@@ -120,12 +145,15 @@ methods:
 | --- | --- | --- |
 | `method` | `HttpMethod::Post` | `Post` or `Put`. |
 | `header` | `Content-Type: application/json` | Adds a header. A header with the same name, ignoring case, replaces an earlier one, including the default `Content-Type`. |
-| `timeout_ms` | `10000` | Fails a request that does not finish in this time. |
+| `timeout` | 10 seconds | Fails a request that does not finish in this time. |
 | `operations_format` | `OperationsFormat::Array` | `Array` sends `operations`. `ByName` sends `operationsByName`. |
 | `max_record_size_bytes` | No limit | Truncates a larger record before sending. |
 
-The endpoint must answer with a status from 200 to 299. Any other status is
-an export error that names the status. The exporter follows no redirects and
+`build` returns an error when the URL does not parse, when the URL does not
+start with `http://` or `https://`, or when a header name or value is
+invalid. The error message includes neither the URL nor a header value. The
+endpoint must answer with a status from 200 to 299. Any other status is an
+export error that names the status. The exporter follows no redirects and
 does not retry.
 
 `OpenSearchExporter` sends `PUT {endpoint}/{index}/_doc/{execution ARN}`
@@ -138,12 +166,14 @@ It has these builder methods:
 | `index_name` | `durable-execution-telemetry` | The index to write to. |
 | `region` | The default region chain | The region of the `SigV4` signature. |
 | `basic_auth` | `SigV4` with the default credential chain and service name `es` | Sends HTTP basic authentication instead. |
-| `timeout_ms` | `10000` | Fails a request that does not finish in this time. |
+| `timeout` | 10 seconds | Fails a request that does not finish in this time. |
 | `max_record_size_bytes` | `10000000` | Truncates a larger record before sending. |
 
-The exporter does not create the index. Any status outside 200 to 299 is an
-export error that names the status and includes the first 500 characters of
-the response body.
+`build` returns an error when the endpoint and the index name do not form
+a URL that starts with `http://` or `https://`. The exporter does not
+create the index. Any status outside 200 to 299 is an export error that
+names the status and includes the first 500 characters of the response
+body.
 
 `ElasticExporter` sends `PUT {endpoint}/{index}/_doc/{execution ARN}` with
 the `operations` array form of the record as the body. The ARN is
@@ -155,14 +185,18 @@ builder methods:
 | Builder method | Default | Effect |
 | --- | --- | --- |
 | `index_name` | `durable-execution-telemetry` | The index to write to. |
-| `api_key` | Empty | Sends `Authorization: ApiKey <value>`. The value is the `encoded` field of the `POST /_security/api_key` response, the base64 form of `id:api_key`. An exporter with an empty key fails every export. |
+| `api_key` | Empty | Sends `Authorization: ApiKey <value>`. The value is the `encoded` field of the `POST /_security/api_key` response, the base64 form of `id:api_key`. |
 | `basic_auth` | API key | Sends HTTP basic authentication instead. |
-| `timeout_ms` | `10000` | Fails a request that does not finish in this time. |
+| `timeout` | 10 seconds | Fails a request that does not finish in this time. |
 | `max_record_size_bytes` | `10000000` | Truncates a larger record before sending. |
 
-The exporter does not create the index, a template or a lifecycle policy.
-Any status outside 200 to 299 is an export error that names the status and
-includes the first 500 characters of the response body.
+`build` returns an error when the endpoint has a query or a fragment, when
+neither `api_key` nor `basic_auth` sets a credential, or when the endpoint
+and the index name do not form a URL that starts with `http://` or
+`https://`. The exporter does not create the index, a template or a
+lifecycle policy. Any status outside 200 to 299 is an export error that
+names the status and includes the first 500 characters of the response
+body.
 
 **An index template is required before the first export.** The fields
 `input`, `output` and `operations[].result` hold arbitrary JSON. Elasticsearch
@@ -300,9 +334,8 @@ The API key or user needs the `index` (or `write`) privilege on the index. To
 let the first write create the index, it also needs `auto_configure` or
 `create_index`.
 
-An endpoint with a query or a fragment is an export error, and the exporter
-sends no request. The exporter percent-encodes `index_name` as one path
-segment, so `/`, `?` and `#` in it cannot change the request path.
+The exporter percent-encodes `index_name` as one path segment, so `/`, `?`
+and `#` in it cannot change the request path.
 
 `index_name` must be a regular index or an alias, not a data stream. A data
 stream accepts only `create` operations, so it rejects the overwrite-by-id
@@ -321,9 +354,13 @@ a string. The exporter supports JSON only: `build` returns an error for
 | --- | --- | --- |
 | `header` | `Content-Type: application/json` | Adds a header, for example an API key. A header with the same name, ignoring case, replaces an earlier one, including the default `Content-Type`. |
 | `protocol` | `OtlpProtocol::HttpJson` | `HttpProtobuf` makes `build` return an error. |
-| `timeout_ms` | `10000` | Fails a request that does not finish in this time. |
+| `timeout` | 10 seconds | Fails a request that does not finish in this time. |
 | `operations_format` | `OperationsFormat::Array` | `Array`, `ByName` or `Both` in the log body. |
 | `max_record_size_bytes` | `1000000` | Truncates a record whose whole request body is larger. `0` disables truncation. |
+
+`build` also returns an error when the endpoint does not parse, when the
+endpoint does not start with `http://` or `https://`, or when a header name
+or value is invalid.
 
 The size limit of `OtelExporter` measures the whole request body, which
 embeds the record as an escaped string. An exporter measures a different

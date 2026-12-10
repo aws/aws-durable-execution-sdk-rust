@@ -86,11 +86,11 @@ pub use config::{
     ContentConfig, ContentSetting, EmitMode, OperationDetail, OperationOverride, Transform,
 };
 pub use exporter::{ExportFuture, TelemetryExporter};
+pub use exporters::LambdaLogExporter;
 #[cfg(feature = "aurora")]
 pub use exporters::{AuroraEngine, AuroraExporter, AuroraExporterBuilder};
 #[cfg(feature = "cloudwatch-logs")]
 pub use exporters::{CloudWatchLogsExporter, CloudWatchLogsExporterBuilder};
-pub use exporters::{DEFAULT_MAX_RECORD_SIZE_BYTES, LambdaLogExporter};
 #[cfg(feature = "dynamodb")]
 pub use exporters::{DynamoDbExporter, DynamoDbExporterBuilder};
 #[cfg(feature = "elastic")]

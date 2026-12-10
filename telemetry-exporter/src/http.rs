@@ -2,7 +2,7 @@
 //!
 //! An exporter that sends HTTP requests uses [`HttpSender`]. The module is
 //! compiled when the feature of such an exporter is on. The gate is on
-//! `mod http` in `src/lib.rs`. The `http-client` feature enables the
+//! `mod http` in `src/lib.rs`. The feature of each such exporter enables the
 //! crates that this module uses.
 
 use std::error::Error;
@@ -89,23 +89,11 @@ impl HttpSender {
         headers: &[(String, String)],
         body: String,
     ) -> Result<HttpResponse, BoxError> {
-        let mut request = HttpRequest::new(SdkBody::from(body));
-        request
-            .set_method(method)
-            .map_err(|error| format!("invalid HTTP method {method:?}: {error}"))?;
-        request
-            .set_uri(url)
-            .map_err(|error| format!("invalid URL: {error}"))?;
-        for (name, value) in headers {
-            request
-                .headers_mut()
-                .try_insert(name.clone(), value.clone())
-                .map_err(|error| format!("invalid header {name:?}: {error}"))?;
-        }
+        let request = build_request(method, url, headers, body)?;
         let timeout = self.timeout;
         tokio::time::timeout(timeout, self.round_trip(request))
             .await
-            .map_err(|_| format!("request timed out after {} ms", timeout.as_millis()))?
+            .map_err(|_| format!("request timed out after {timeout:?}"))?
     }
 
     /// Sends `request` and reads the whole response body.
@@ -159,6 +147,64 @@ impl std::fmt::Debug for RedactedHeaders<'_> {
             .entries(self.0.iter().map(|(name, _)| (name, REDACTED)))
             .finish()
     }
+}
+
+/// The request that sends `body` to `url` with `method` and `headers`.
+///
+/// [`HttpSender::send`] calls this for each request, and [`check_request`]
+/// calls it when an exporter is built. So a value that the check accepts
+/// is a value that `send` accepts.
+///
+/// # Errors
+///
+/// Returns an error when `method` is not an HTTP method, when `url` does
+/// not parse or its scheme is not `http` or `https`, or when a header name
+/// or value is invalid. The error names a header by its name. It includes
+/// neither the URL nor a header value, because either can hold a secret.
+fn build_request(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: String,
+) -> Result<HttpRequest, String> {
+    let mut request = HttpRequest::new(SdkBody::from(body));
+    request
+        .set_method(method)
+        .map_err(|error| format!("invalid HTTP method {method:?}: {error}"))?;
+    request
+        .set_uri(url)
+        .map_err(|error| format!("invalid URL: {error}"))?;
+    if !has_http_scheme(url) {
+        return Err("invalid URL: the URL must start with http:// or https://".to_owned());
+    }
+    for (name, value) in headers {
+        request
+            .headers_mut()
+            .try_insert(name.clone(), value.clone())
+            .map_err(|_| format!("invalid header {name:?}"))?;
+    }
+    Ok(request)
+}
+
+/// Whether `url` starts with `http://` or `https://`, ignoring case.
+fn has_http_scheme(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    })
+}
+
+/// Checks that [`HttpSender::send`] can build a request from `method`,
+/// `url` and `headers`. It sends nothing.
+///
+/// # Errors
+///
+/// Returns the error that `send` would return for the same values.
+pub(crate) fn check_request(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+) -> Result<(), String> {
+    build_request(method, url, headers, String::new()).map(drop)
 }
 
 /// `context` followed by `error` and each of its sources.
@@ -343,7 +389,18 @@ pub(crate) mod tests {
             .send("POST", &url, &[], String::new())
             .await
             .unwrap_err();
-        assert_eq!(error.to_string(), "request timed out after 100 ms");
+        assert_eq!(error.to_string(), "request timed out after 100ms");
+    }
+
+    #[tokio::test]
+    async fn the_timeout_error_keeps_a_timeout_below_one_millisecond() {
+        let (url, _server) = serve_once(Reply::Silent).await;
+        let sender = HttpSender::new(Duration::from_micros(500));
+        let error = sender
+            .send("POST", &url, &[], String::new())
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "request timed out after 500µs");
     }
 
     #[tokio::test]
@@ -386,6 +443,68 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .to_string()
                 .starts_with("invalid header \"bad name\"")
+        );
+    }
+
+    #[test]
+    fn check_request_accepts_what_send_accepts() {
+        let valid = headers(&[("Authorization", "Bearer token")]);
+        for url in [
+            "http://127.0.0.1:1/",
+            "https://example.com/a?b=1",
+            "HTTPS://example.com",
+        ] {
+            assert_eq!(check_request("POST", url, &valid), Ok(()), "{url}");
+        }
+    }
+
+    #[test]
+    fn check_request_rejects_a_url_that_does_not_parse() {
+        let error = check_request("POST", "http://exa mple/", &[]).unwrap_err();
+        assert!(error.starts_with("invalid URL: "), "{error}");
+        assert!(!error.contains("exa mple"), "{error}");
+        // A URL with a scheme and no host does not parse.
+        for url in ["http://", "http:///path", "https://?q"] {
+            let error = check_request("POST", url, &[]).unwrap_err();
+            assert!(error.starts_with("invalid URL: "), "{url}: {error}");
+            assert!(!error.contains("must start with"), "{url}: {error}");
+        }
+    }
+
+    #[test]
+    fn check_request_rejects_a_url_without_an_http_scheme() {
+        for url in [
+            "htps://example.com/telemetry",
+            "/telemetry",
+            "ftp://example.com/",
+            "mailto:a@example.com",
+        ] {
+            assert_eq!(
+                check_request("POST", url, &[]).unwrap_err(),
+                "invalid URL: the URL must start with http:// or https://",
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_request_rejects_an_invalid_header_and_omits_its_value() {
+        let name = check_request("POST", "http://x/", &headers(&[("bad name", "v")]));
+        assert_eq!(name.unwrap_err(), "invalid header \"bad name\"");
+        let value = check_request("POST", "http://x/", &headers(&[("X-Key", "secret\nvalue")]));
+        assert_eq!(value.unwrap_err(), "invalid header \"X-Key\"");
+    }
+
+    #[tokio::test]
+    async fn send_rejects_a_url_without_an_http_scheme() {
+        let sender = HttpSender::new(Duration::from_secs(5));
+        let error = sender
+            .send("POST", "htps://example.com/telemetry", &[], String::new())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid URL: the URL must start with http:// or https://"
         );
     }
 

@@ -7,13 +7,13 @@ use aws_durable_execution_sdk::BoxError;
 use serde_json::{Value, json};
 
 use crate::exporter::{ExportFuture, TelemetryExporter};
-use crate::http::{HttpSender, REDACTED, RedactedHeaders};
+use crate::http::{HttpSender, REDACTED, RedactedHeaders, check_request};
 use crate::record::{ExecutionStatus, TelemetryRecord};
 use crate::render::{OperationsFormat, render_json};
 use crate::timestamp::parse_iso_ms_any_precision;
 
-/// The default request timeout, in milliseconds.
-const DEFAULT_TIMEOUT_MS: u64 = 10_000;
+/// The default request timeout.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The default size limit of the OTLP request body, in bytes.
 const DEFAULT_MAX_RECORD_SIZE_BYTES: usize = 1_000_000;
@@ -56,17 +56,20 @@ pub enum OtlpProtocol {
 /// request that does not finish within the timeout is an export error. The
 /// exporter does not follow redirects and does not retry.
 ///
-/// The exporter checks the URL and the headers when it sends, not when it
-/// is built. An invalid value is an export error.
+/// [`build`](OtelExporterBuilder::build) checks the URL and the headers.
+/// It sends no request. So a URL that parses and names a host that does
+/// not answer is an export error, not a build error.
 ///
 /// # Examples
 ///
 /// ```no_run
+/// use std::time::Duration;
+///
 /// use aws_durable_execution_sdk_telemetry_exporter::OtelExporter;
 ///
 /// let exporter = OtelExporter::builder("https://otlp.example.com/v1/logs")
 ///     .header("Authorization", "Bearer token")
-///     .timeout_ms(5_000)
+///     .timeout(Duration::from_secs(5))
 ///     .build()?;
 /// # drop(exporter);
 /// # Ok::<(), aws_durable_execution_sdk::BoxError>(())
@@ -85,7 +88,7 @@ pub struct OtelExporterBuilder {
     endpoint: String,
     headers: Vec<(String, String)>,
     protocol: OtlpProtocol,
-    timeout_ms: u64,
+    timeout: Duration,
     operations_format: OperationsFormat,
     max_record_size_bytes: usize,
 }
@@ -123,7 +126,7 @@ impl fmt::Debug for OtelExporterBuilder {
             endpoint: _,
             headers,
             protocol,
-            timeout_ms,
+            timeout,
             operations_format,
             max_record_size_bytes,
         } = self;
@@ -132,7 +135,7 @@ impl fmt::Debug for OtelExporterBuilder {
             .field("endpoint", &REDACTED)
             .field("headers", &RedactedHeaders(headers))
             .field("protocol", protocol)
-            .field("timeout_ms", timeout_ms)
+            .field("timeout", timeout)
             .field("operations_format", operations_format)
             .field("max_record_size_bytes", max_record_size_bytes)
             .finish()
@@ -147,7 +150,7 @@ impl OtelExporter {
             endpoint: endpoint.into(),
             headers: Vec::new(),
             protocol: OtlpProtocol::HttpJson,
-            timeout_ms: DEFAULT_TIMEOUT_MS,
+            timeout: DEFAULT_TIMEOUT,
             operations_format: OperationsFormat::Array,
             max_record_size_bytes: DEFAULT_MAX_RECORD_SIZE_BYTES,
         }
@@ -222,12 +225,19 @@ impl OtelExporter {
         Ok(serde_json::to_string(&payload)?)
     }
 
-    /// Sends `record` and checks the status.
-    async fn post(&self, record: &TelemetryRecord) -> Result<(), BoxError> {
-        let body = self.payload(record)?;
+    /// The headers of each request: the default `Content-Type`, then the
+    /// headers of the builder.
+    fn request_headers(&self) -> Vec<(String, String)> {
         let mut headers = Vec::with_capacity(self.headers.len() + 1);
         headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
         headers.extend(self.headers.iter().cloned());
+        headers
+    }
+
+    /// Sends `record` and checks the status.
+    async fn post(&self, record: &TelemetryRecord) -> Result<(), BoxError> {
+        let body = self.payload(record)?;
+        let headers = self.request_headers();
         let response = self
             .sender
             .send("POST", &self.endpoint, &headers, body)
@@ -268,9 +278,9 @@ impl OtelExporterBuilder {
         self
     }
 
-    /// Sets the request timeout in milliseconds. The default is 10,000.
-    pub fn timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.timeout_ms = timeout_ms;
+    /// Sets the request timeout. The default is 10 seconds.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
         self
     }
 
@@ -292,19 +302,24 @@ impl OtelExporterBuilder {
     ///
     /// # Errors
     ///
-    /// Returns an error when the protocol is [`OtlpProtocol::HttpProtobuf`].
+    /// Returns an error when the protocol is [`OtlpProtocol::HttpProtobuf`],
+    /// when the endpoint does not parse, when it does not start with
+    /// `http://` or `https://`, or when a header name or value is invalid.
     pub fn build(self) -> Result<OtelExporter, BoxError> {
         if self.protocol != OtlpProtocol::HttpJson {
             return Err("OtelExporter: http/protobuf is not supported. Use http/json.".into());
         }
-        let timeout = Duration::from_millis(self.timeout_ms);
-        Ok(OtelExporter {
+        let timeout = self.timeout;
+        let exporter = OtelExporter {
             endpoint: self.endpoint,
             headers: self.headers,
             operations_format: self.operations_format,
             max_record_size_bytes: self.max_record_size_bytes,
             sender: HttpSender::new(timeout),
-        })
+        };
+        check_request("POST", &exporter.endpoint, &exporter.request_headers())
+            .map_err(|error| format!("OtelExporter: {error}"))?;
+        Ok(exporter)
     }
 }
 
@@ -378,7 +393,7 @@ mod tests {
         let exporter = OtelExporter::builder("http://x/")
             .header("a", "1")
             .protocol(OtlpProtocol::HttpJson)
-            .timeout_ms(250)
+            .timeout(Duration::from_millis(250))
             .operations_format(OperationsFormat::Both)
             .max_record_size_bytes(99)
             .build()
@@ -712,23 +727,41 @@ mod tests {
     async fn a_slow_endpoint_is_a_timeout_error() {
         let (url, _server) = serve_once(Reply::Silent).await;
         let exporter = OtelExporter::builder(url)
-            .timeout_ms(100)
+            .timeout(Duration::from_millis(100))
             .build()
             .expect("built");
         let error = exporter.export(&record(vec![])).await.unwrap_err();
         assert_eq!(
             error.to_string(),
-            "OtelExporter: request timed out after 100 ms"
+            "OtelExporter: request timed out after 100ms"
         );
     }
 
-    #[tokio::test]
-    async fn an_invalid_url_is_an_export_error() {
-        let exporter = OtelExporter::builder("not a url").build().expect("built");
-        let error = exporter.export(&record(vec![])).await.unwrap_err();
-        assert!(
-            error.to_string().starts_with("OtelExporter: invalid URL"),
-            "{error}"
+    #[test]
+    fn an_endpoint_that_does_not_parse_is_a_build_error() {
+        let error = OtelExporter::builder("not a url").build().unwrap_err();
+        let text = error.to_string();
+        assert!(text.starts_with("OtelExporter: invalid URL: "), "{text}");
+    }
+
+    #[test]
+    fn an_endpoint_without_an_http_scheme_is_a_build_error() {
+        let error = OtelExporter::builder("/v1/logs").build().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "OtelExporter: invalid URL: the URL must start with http:// or https://"
+        );
+    }
+
+    #[test]
+    fn an_invalid_header_is_a_build_error_that_omits_the_value() {
+        let error = OtelExporter::builder("http://x/")
+            .header("X-Api-Key", "secret\nvalue")
+            .build()
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "OtelExporter: invalid header \"X-Api-Key\""
         );
     }
 }
