@@ -584,6 +584,23 @@ fills the fields it leaves unset as JS `createRetryStrategy` does, with 3
 attempts and a 300 second cap, and its `retry_if(predicate)` retries only the
 errors for which the predicate returns `true`.
 
+To set one default for every step in the execution, set
+`default_retry_strategy`. It applies to the steps of every context: the root,
+child contexts, `map` items, `parallel` branches, and the submitter step of
+`wait_for_callback`. A step's own `.retry_strategy(...)` or
+`.retry_strategy_config(...)` still wins:
+
+```rust no_run
+use aws_durable_execution_sdk::{Options, RetryDecision};
+
+let options = Options::builder()
+    .default_retry_strategy(|_err, _attempt| RetryDecision::Stop)
+    .build()
+    .expect("valid options");
+```
+
+Pass the options to `durable::run_with_options` or `durable::wrap`.
+
 `StepSemantics::AtLeastOnce` is the default: the SDK re-executes the
 body on resume if the previous attempt started but recorded no outcome.
 The body starts without waiting for the `START` checkpoint. The outcome is

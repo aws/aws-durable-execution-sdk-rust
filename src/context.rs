@@ -502,6 +502,10 @@ struct Inner {
     /// [`default_step_semantics`](crate::OptionsBuilder::default_step_semantics),
     /// copied into every derived context.
     default_step_semantics: crate::StepSemantics,
+    /// The invocation's
+    /// [`default_retry_strategy`](crate::OptionsBuilder::default_retry_strategy),
+    /// copied into every derived context.
+    default_retry_strategy: Option<crate::SharedRetryStrategy>,
     /// True inside a body that runs again to rebuild the result of a
     /// recorded success (`ReplayChildren`). Copied into every derived context.
     rebuilding: bool,
@@ -619,6 +623,7 @@ impl DurableContext {
                 nesting_level: 0,
                 preserve_child_depth: 0,
                 default_step_semantics: crate::StepSemantics::default(),
+                default_retry_strategy: None,
                 rebuilding: false,
             }),
             awaited: None,
@@ -662,6 +667,7 @@ impl DurableContext {
                 nesting_level: 0,
                 preserve_child_depth: 0,
                 default_step_semantics: crate::StepSemantics::default(),
+                default_retry_strategy: None,
                 rebuilding: false,
             }),
             awaited: None,
@@ -705,6 +711,7 @@ impl DurableContext {
                 nesting_level: 0,
                 preserve_child_depth: 0,
                 default_step_semantics: crate::StepSemantics::default(),
+                default_retry_strategy: None,
                 rebuilding: false,
             }),
             awaited: None,
@@ -758,6 +765,7 @@ impl DurableContext {
                 nesting_level: 0,
                 preserve_child_depth,
                 default_step_semantics: crate::StepSemantics::default(),
+                default_retry_strategy: None,
                 rebuilding: false,
             }),
             awaited: None,
@@ -779,6 +787,27 @@ impl DurableContext {
     /// The semantics of a step that sets none.
     pub(crate) fn default_step_semantics(&self) -> crate::StepSemantics {
         self.inner.default_step_semantics
+    }
+
+    /// Sets the retry strategy of every step that sets none, in this root
+    /// context and every context derived from it (see
+    /// [`default_retry_strategy`](crate::OptionsBuilder::default_retry_strategy)).
+    pub(crate) fn with_default_retry_strategy(
+        mut self,
+        strategy: Option<crate::SharedRetryStrategy>,
+    ) -> Self {
+        #[expect(clippy::expect_used)]
+        // reason: the caller sets it on a new root context, before any clone
+        // or derived context holds its `Inner`.
+        let inner = Arc::get_mut(&mut self.inner).expect("a new root context is not shared");
+        inner.default_retry_strategy = strategy;
+        self
+    }
+
+    /// The retry strategy of a step that sets none, when the handler set
+    /// one.
+    pub(crate) fn default_retry_strategy(&self) -> Option<crate::SharedRetryStrategy> {
+        self.inner.default_retry_strategy.clone()
     }
 
     /// Test-only root with an empty log, an in-memory client and the
@@ -854,6 +883,7 @@ impl DurableContext {
                 nesting_level: 0,
                 preserve_child_depth: 0,
                 default_step_semantics: crate::StepSemantics::default(),
+                default_retry_strategy: None,
                 rebuilding: false,
             }),
             awaited: None,
@@ -921,6 +951,7 @@ impl DurableContext {
                 nesting_level: self.inner.nesting_level.saturating_add(1),
                 preserve_child_depth: self.inner.preserve_child_depth,
                 default_step_semantics: self.inner.default_step_semantics,
+                default_retry_strategy: self.inner.default_retry_strategy.clone(),
                 rebuilding: self.inner.rebuilding || rebuilding,
             }),
             awaited: None,
@@ -974,6 +1005,7 @@ impl DurableContext {
                 nesting_level: self.inner.nesting_level,
                 preserve_child_depth: self.inner.preserve_child_depth,
                 default_step_semantics: self.inner.default_step_semantics,
+                default_retry_strategy: self.inner.default_retry_strategy.clone(),
                 rebuilding: self.inner.rebuilding,
             }),
             awaited: None,
@@ -1220,6 +1252,7 @@ impl DurableContext {
                 nesting_level: self.inner.nesting_level,
                 preserve_child_depth: self.inner.preserve_child_depth,
                 default_step_semantics: self.inner.default_step_semantics,
+                default_retry_strategy: self.inner.default_retry_strategy.clone(),
                 rebuilding: self.inner.rebuilding,
             }),
             awaited: None,
@@ -3104,8 +3137,8 @@ impl DurableContext {
     /// the policy with
     /// [`retry_strategy`](WithRetryBuilder::retry_strategy) or
     /// [`retry_strategy_config`](WithRetryBuilder::retry_strategy_config);
-    /// without one, the step default applies (6 total attempts with
-    /// exponential backoff).
+    /// without one, the SDK default applies (6 total attempts with
+    /// exponential backoff), not the handler's `default_retry_strategy`.
     ///
     /// When retries exhaust, the block fails with a
     /// [`ChildContextError`](crate::ChildContextError) of kind
@@ -4335,6 +4368,29 @@ mod tests {
             assert_eq!(
                 ctx.default_step_semantics(),
                 StepSemantics::AtLeastOnceAsync
+            );
+        }
+    }
+
+    /// Every derived context keeps the root's default retry strategy.
+    #[test]
+    fn derived_contexts_keep_default_retry_strategy() {
+        let (root, _client) = DurableContext::test_context_with_depth(0);
+        assert!(root.default_retry_strategy().is_none());
+        let root =
+            root.with_default_retry_strategy(Some(Arc::new(|_err: &StepError, _attempt: u32| {
+                crate::RetryDecision::Stop
+            })));
+        assert!(root.default_retry_strategy().is_some());
+        let batch = root.new_child("1", None);
+        let normal = batch.new_child("1-1", None);
+        let flat = batch.new_flat_child("1-2", "parent", None);
+        let virtual_child = root.new_virtual_child("2", None);
+        for ctx in [&root, &batch, &normal, &flat, &virtual_child] {
+            let strategy = ctx.default_retry_strategy().expect("inherited");
+            assert_eq!(
+                strategy(&StepError::interrupted(), 1),
+                crate::RetryDecision::Stop
             );
         }
     }

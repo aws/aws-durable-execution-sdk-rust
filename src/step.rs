@@ -1204,8 +1204,11 @@ async fn handle_failure(
     };
 
     // Consult the retry strategy. The strategy sees the live escaping
-    // error through the step error's `source()`.
+    // error through the step error's `source()`. The step's own strategy
+    // wins, then the handler's default, then the SDK default.
     let decision = if let Some(strategy) = retry_strategy {
+        strategy(&step_err, attempt)
+    } else if let Some(strategy) = ctx.default_retry_strategy() {
         strategy(&step_err, attempt)
     } else {
         default_retry_strategy()(&step_err, attempt)
@@ -1840,6 +1843,145 @@ mod tests {
 
         let result = exec.execute().await;
         assert_eq!(result.unwrap(), 42);
+    }
+
+    /// A handler-level default retry strategy decides for a step that sets
+    /// none.
+    #[tokio::test]
+    async fn handler_default_retry_strategy_stops_normal_failure() {
+        let (ctx, client) = context_over(Vec::new());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_by_strategy = Arc::clone(&seen);
+        let ctx = ctx.with_default_retry_strategy(Some(Arc::new(
+            move |err: &StepError, attempt: u32| {
+                seen_by_strategy
+                    .lock()
+                    .expect("strategy log lock")
+                    .push((err.kind().to_string(), attempt));
+                RetryDecision::Stop
+            },
+        )));
+        let op_id = ctx.mint_id();
+        let exec = StepExecution {
+            ctx,
+            op_id,
+            name: Some("s".to_owned()),
+            retry_strategy: None,
+            serdes: crate::serdes::JsonSerdes,
+            semantics: StepSemantics::default(),
+            sub_type: OperationSubType::STEP,
+            plugin_name: None,
+            on_pause: None,
+            closure: |_: StepContext| async { Err::<i32, BoxError>("boom".into()) },
+            _marker: std::marker::PhantomData,
+        };
+        let result = tokio::time::timeout(Duration::from_secs(5), exec.execute())
+            .await
+            .expect("the default stopped the step instead of waiting for a retry");
+        result.expect_err("the default stopped the step");
+        assert_eq!(
+            *seen.lock().expect("strategy log lock"),
+            [("execution failed".to_owned(), 1)]
+        );
+        let fail = recorded_error_for(&client, &OperationAction::Fail);
+        assert_eq!(fail.error_message(), Some("boom"));
+    }
+
+    /// The handler default can retry a step that sets no strategy.
+    #[tokio::test]
+    async fn handler_default_retry_strategy_retries_normal_failure() {
+        let (ctx, client) = context_over(Vec::new());
+        let ctx =
+            ctx.with_default_retry_strategy(Some(Arc::new(|_err: &StepError, _attempt: u32| {
+                RetryDecision::retry(Duration::from_secs(7))
+            })));
+        let op_id = ctx.mint_id();
+        let exec = StepExecution {
+            ctx,
+            op_id,
+            name: Some("s".to_owned()),
+            retry_strategy: None,
+            serdes: crate::serdes::JsonSerdes,
+            semantics: StepSemantics::default(),
+            sub_type: OperationSubType::STEP,
+            plugin_name: None,
+            on_pause: None,
+            closure: |_: StepContext| async { Err::<i32, BoxError>("boom".into()) },
+            _marker: std::marker::PhantomData,
+        };
+        let signal = Arc::clone(exec.ctx.coordinator());
+        let ownership = Arc::clone(exec.ctx.task_ownership());
+        let outcome = crate::driver::test_support::outcome_of(
+            exec.ctx.clone(),
+            ownership,
+            signal,
+            exec.execute(),
+        )
+        .await;
+        assert_eq!(outcome, crate::driver::InvocationOutcome::Pending);
+        let retry = recorded_error_for(&client, &OperationAction::Retry);
+        assert_eq!(retry.error_message(), Some("boom"));
+        let updates = client.recorded_updates();
+        let retry_update = updates
+            .iter()
+            .find(|u| matches!(u.action(), OperationAction::Retry))
+            .expect("a Retry update must be recorded");
+        let delay = retry_update
+            .step_options()
+            .and_then(aws_sdk_lambda::types::StepOptions::next_attempt_delay_seconds)
+            .expect("Retry update must carry NextAttemptDelaySeconds");
+        assert_eq!(delay, 7, "the handler default's delay must be used");
+    }
+
+    /// A step's own strategy wins over the handler default.
+    #[tokio::test]
+    async fn own_retry_strategy_wins_over_handler_default() {
+        let (ctx, client) = context_over(Vec::new());
+        let default_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let default_calls_by_strategy = Arc::clone(&default_calls);
+        let ctx = ctx.with_default_retry_strategy(Some(Arc::new(
+            move |_err: &StepError, _attempt: u32| {
+                default_calls_by_strategy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                RetryDecision::Stop
+            },
+        )));
+        let op_id = ctx.mint_id();
+        let exec = StepExecution {
+            ctx,
+            op_id,
+            name: Some("s".to_owned()),
+            retry_strategy: Some(Box::new(|_err: &StepError, _attempt: u32| {
+                RetryDecision::retry(Duration::from_secs(1))
+            })),
+            serdes: crate::serdes::JsonSerdes,
+            semantics: StepSemantics::default(),
+            sub_type: OperationSubType::STEP,
+            plugin_name: None,
+            on_pause: None,
+            closure: |_: StepContext| async { Err::<i32, BoxError>("boom".into()) },
+            _marker: std::marker::PhantomData,
+        };
+        let signal = Arc::clone(exec.ctx.coordinator());
+        let ownership = Arc::clone(exec.ctx.task_ownership());
+        let outcome = crate::driver::test_support::outcome_of(
+            exec.ctx.clone(),
+            ownership,
+            signal,
+            exec.execute(),
+        )
+        .await;
+        assert_eq!(outcome, crate::driver::InvocationOutcome::Pending);
+        assert!(
+            client
+                .recorded_updates()
+                .iter()
+                .any(|u| *u.action() == OperationAction::Retry)
+        );
+        assert_eq!(
+            default_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the step's own strategy wins"
+        );
     }
 
     #[tokio::test]
@@ -3490,6 +3632,81 @@ mod tests {
         assert_eq!(outcome, crate::driver::InvocationOutcome::Pending);
         let retry = recorded_error_for(&client, &OperationAction::Retry);
         assert_eq!(retry.error_type(), Some(STEP_INTERRUPTED_ERROR_TYPE));
+    }
+
+    #[tokio::test]
+    async fn step_at_most_once_interrupted_uses_handler_default_strategy() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let executed = Arc::new(AtomicBool::new(false));
+        let (ctx, client) = context_over(vec![step_record(CheckpointStatus::Started, 0, None)]);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_by_strategy = Arc::clone(&seen);
+        let ctx = ctx.with_default_retry_strategy(Some(Arc::new(
+            move |err: &StepError, _attempt: u32| {
+                seen_by_strategy
+                    .lock()
+                    .expect("strategy log lock")
+                    .push(err.kind().to_string());
+                RetryDecision::Stop
+            },
+        )));
+        let exec = at_most_once_over_started(ctx, None, Arc::clone(&executed));
+
+        let err = exec
+            .execute()
+            .await
+            .expect_err("the default stopped the interrupted step");
+        assert_eq!(
+            *seen.lock().expect("strategy log lock"),
+            ["step interrupted"]
+        );
+        let fail = recorded_error_for(&client, &OperationAction::Fail);
+        assert_eq!(fail.error_type(), Some(STEP_INTERRUPTED_ERROR_TYPE));
+        assert!(!executed.load(Ordering::SeqCst));
+        assert!(
+            matches!(err.kind(), OperationErrorKind::Step(step_err) if matches!(step_err.kind(), StepErrorKind::Interrupted)),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn step_at_most_once_interrupted_own_strategy_wins_over_handler_default() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+        let executed = Arc::new(AtomicBool::new(false));
+        let (ctx, client) = context_over(vec![step_record(CheckpointStatus::Started, 0, None)]);
+        let default_calls = Arc::new(AtomicU32::new(0));
+        let default_calls_by_strategy = Arc::clone(&default_calls);
+        let ctx = ctx.with_default_retry_strategy(Some(Arc::new(
+            move |_err: &StepError, _attempt: u32| {
+                default_calls_by_strategy.fetch_add(1, Ordering::SeqCst);
+                RetryDecision::Stop
+            },
+        )));
+        let (strategy, seen) =
+            kind_recording_strategy(RetryDecision::retry(Duration::from_secs(5)));
+        let signal = Arc::clone(ctx.coordinator());
+        let ownership = Arc::clone(ctx.task_ownership());
+        let root = ctx.clone();
+        let exec = at_most_once_over_started(ctx, Some(strategy), Arc::clone(&executed));
+
+        let outcome =
+            crate::driver::test_support::outcome_of(root, ownership, signal, exec.execute()).await;
+        assert_eq!(outcome, crate::driver::InvocationOutcome::Pending);
+        assert_eq!(*seen.lock().expect("kind log lock"), ["step interrupted"]);
+        assert_eq!(
+            default_calls.load(Ordering::SeqCst),
+            0,
+            "the step's own strategy wins"
+        );
+        assert!(!executed.load(Ordering::SeqCst));
+        assert!(
+            client
+                .recorded_updates()
+                .iter()
+                .any(|u| *u.action() == OperationAction::Retry)
+        );
     }
 
     #[tokio::test]
