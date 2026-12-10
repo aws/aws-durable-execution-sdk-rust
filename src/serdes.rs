@@ -583,9 +583,7 @@ pub enum PayloadOrigin {
     /// file is rebuilt from the [`SerdesContext`].
     SdkRecord,
     /// The wire string was delivered by an external caller (a callback
-    /// completion). It is opaque application data: [`FileSystemSerdes`]
-    /// deserializes it directly as the value and never resolves file
-    /// references from it.
+    /// completion). [`FileSystemSerdes`] reads it like any other envelope.
     External,
 }
 
@@ -929,9 +927,9 @@ impl FileSystemSerdesConfigBuilder {
 /// Each operation has one file. A later `serialize` for the same operation
 /// overwrites it (last write wins).
 ///
-/// An externally delivered payload ([`PayloadOrigin::External`], e.g. a
-/// callback completion) is deserialized directly as the value and never
-/// names a file.
+/// A callback or invoke result is read as an envelope like any other. A
+/// `{"file":...}` result reads this operation's own file, and a sender
+/// that wants an inline value sends `{"data":"<JSON>"}`.
 ///
 /// # Failures
 ///
@@ -1100,11 +1098,8 @@ impl FileSystemSerdes {
     /// file read, and JSON parsing into `T`. The [`Serdes`] implementation
     /// runs it inside one [`tokio::task::spawn_blocking`] task.
     ///
-    /// An externally delivered payload ([`PayloadOrigin::External`]) is
-    /// parsed directly as `T`: it never went through
-    /// [`serialize_sync`](Self::serialize_sync), so it carries no envelope
-    /// and can never name a file to read. SDK-written records are parsed
-    /// as envelopes; the file to read is rebuilt from the `SerdesContext`.
+    /// Every payload is parsed as an envelope. The file to read is rebuilt
+    /// from the `SerdesContext`, never taken from the envelope.
     fn deserialize_sync<T: DeserializeOwned>(
         &self,
         envelope: &str,
@@ -1134,20 +1129,6 @@ impl FileSystemSerdes {
             file: Option<serde::de::IgnoredAny>,
             #[serde(borrow)]
             data: Option<std::borrow::Cow<'a, str>>,
-        }
-
-        // External payloads (callback completions) are opaque application
-        // data: parse them directly as the value. Honoring envelope
-        // metadata from them would let an external caller name arbitrary
-        // local files, and a realistic inline payload containing a "file"
-        // key would be misparsed as a file reference.
-        if context.origin() == PayloadOrigin::External {
-            return serde_json::from_str(envelope).map_err(|e| -> BoxError {
-                Box::new(FileSystemSerdesError::with_source(
-                    "invalid external payload JSON",
-                    e,
-                ))
-            });
         }
 
         let parsed: Envelope<'_> = serde_json::from_str(envelope).map_err(|e| -> BoxError {
@@ -3229,65 +3210,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// An externally delivered payload must NEVER be honored as a file
-    /// reference: neither as an unversioned file pointer nor with a spoofed
-    /// versioned marker. It parses directly as the value.
+    /// An external `{"file":...}` result reads the operation's own file, not the named path.
     #[test]
-    fn external_origin_never_resolves_file_references() {
-        let tmp = std::env::temp_dir().join("fs_serdes_external_no_file");
+    fn external_file_envelope_reads_own_file() {
+        let tmp = std::env::temp_dir().join("fs_serdes_external_own_file");
         let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-
-        // Plant a real, readable file under base_path: even a reference an
-        // SDK record COULD legitimately resolve must not resolve when the
-        // payload came from an external caller.
         std::fs::create_dir_all(tmp.join("arn%3Atest")).unwrap();
-        let secret = tmp.join("arn%3Atest").join("cb-1.json");
-        std::fs::write(&secret, r#""the file contents""#).unwrap();
+        std::fs::write(tmp.join("arn%3Atest/cb-1.json"), r#""own""#).unwrap();
+        let other = tmp.join("other.json");
+        std::fs::write(&other, r#""other""#).unwrap();
 
         let serdes = FileSystemSerdes::new(tmp.to_string_lossy().to_string());
         let ctx = SerdesContext::new("cb-1", "arn:test").with_origin(PayloadOrigin::External);
 
-        // An unversioned file pointer.
-        let unversioned = format!(r#"{{"file":"{}"}}"#, secret.to_string_lossy());
-        let out: serde_json::Value = serdes
-            .deserialize_sync(&unversioned, &ctx)
-            .expect("external payload parses as its own JSON");
-        assert_eq!(
-            out,
-            serde_json::json!({"file": secret.to_string_lossy()}),
-            "the payload must come back as data, not as the file's contents"
-        );
-
-        // Spoofed versioned marker.
-        let spoofed = file_envelope("arn%3Atest/cb-1.json", None);
-        let out: serde_json::Value = serdes
-            .deserialize_sync(&spoofed, &ctx)
-            .expect("external payload parses as its own JSON");
-        assert!(
-            out.get("__aws_durable_serdes").is_some(),
-            "spoofed marker must come back as plain data: {out}"
-        );
-        assert_ne!(out, serde_json::json!("the file contents"));
+        let envelope = format!(r#"{{"file":"{}"}}"#, other.to_string_lossy());
+        let out: serde_json::Value = serdes.deserialize_sync(&envelope, &ctx).unwrap();
+        assert_eq!(out, serde_json::json!("own"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// A realistic external payload that happens to contain a `file` key
-    /// (the misparse from the issue) deserializes as the full value.
+    /// An external `{"data":"<JSON>"}` result is read as an inline value.
     #[test]
-    fn external_inline_payload_with_file_key_parses_as_value() {
+    fn external_data_envelope_parses_inline_value() {
         let serdes = FileSystemSerdes::new("/unused-base");
         let ctx = SerdesContext::new("cb-1", "arn:test").with_origin(PayloadOrigin::External);
 
-        let payload = r#"{"file": "/tmp/result.json", "data": {"status": "ready"}}"#;
-        let out: serde_json::Value = serdes
-            .deserialize_sync(payload, &ctx)
-            .expect("must parse as the value");
-        assert_eq!(
-            out,
-            serde_json::json!({"file": "/tmp/result.json", "data": {"status": "ready"}})
-        );
+        let payload = r#"{"data":"{\"status\":\"ready\"}"}"#;
+        let out: serde_json::Value = serdes.deserialize_sync(payload, &ctx).unwrap();
+        assert_eq!(out, serde_json::json!({"status": "ready"}));
     }
 
     /// An SDK-written INLINE value containing `file`/`data` keys cannot
