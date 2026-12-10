@@ -510,14 +510,6 @@ This page lists every place where the Rust SDK behaves differently from the Java
 - **Decision:** Rust language and Decision (2026-11-07): callers write only the output type.
 - **Where:** `src/serdes.rs`, `PayloadSerializer`; `src/builders/invoke.rs`, `InvokeBuilder::payload_serdes`.
 
-### `FileSystemSerdes`
-
-- **JavaScript:** Reads a file for any envelope with a `file` field, including an externally delivered payload.
-- **Rust:** Reads a file only for SDK-written records. An externally delivered payload is parsed as the value.
-- **Why:** External input can look like a file envelope.
-- **Decision:** Rust hardening (2026-12-03): external payloads never name a file.
-- **Where:** `src/serdes.rs`, `FileSystemSerdes`, `PayloadOrigin`.
-
 ### Preview hook
 
 - **JavaScript:** `generatePreview` receives the value and runs after the file is written. A hook that throws leaves the file on disk unreferenced.
