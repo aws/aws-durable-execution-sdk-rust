@@ -586,6 +586,42 @@ impl OptionsBuilder {
         self
     }
 
+    /// Sets the retry strategy of every step in the execution that does
+    /// not set its own, from a
+    /// [`RetryStrategyConfig`](crate::builders::RetryStrategyConfig).
+    ///
+    /// This is the configuration form of
+    /// [`default_retry_strategy`](Self::default_retry_strategy). Use it to
+    /// shape the attempt count and backoff without writing a closure. A
+    /// step's own retry strategy still wins.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use aws_durable_execution_sdk::builders::RetryStrategyConfig;
+    /// use aws_durable_execution_sdk::Options;
+    /// use std::time::Duration;
+    ///
+    /// let opts = Options::builder()
+    ///     .default_retry_strategy_config(
+    ///         RetryStrategyConfig::builder()
+    ///             .max_attempts(3)
+    ///             .initial_delay(Duration::from_secs(1))
+    ///             .build(),
+    ///     )
+    ///     .build()
+    ///     .expect("valid config");
+    /// # drop(opts);
+    /// ```
+    pub fn default_retry_strategy_config(
+        mut self,
+        config: crate::builders::RetryStrategyConfig,
+    ) -> Self {
+        let strategy = config.into_retry_strategy();
+        self.default_retry_strategy = Some(Arc::new(move |err, attempt| strategy(err, attempt)));
+        self
+    }
+
     /// Builds the [`Options`] from the configured values.
     ///
     /// # Errors

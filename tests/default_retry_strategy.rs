@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use aws_durable_execution_sdk as durable;
+use durable::builders::RetryStrategyConfig;
 use durable::test_util::{CallbackReply, LocalRunner};
 use durable::{BoxError, Branch, DurableContext, RetryDecision};
 
@@ -62,6 +63,35 @@ async fn default_applies_to_a_root_step() {
     assert!(result.is_success(), "{result:?}");
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     let step = result.operation("root-step").expect("the root step");
+    assert!(step.failed(), "{step:?}");
+}
+
+#[tokio::test]
+async fn default_retry_strategy_config_applies_to_an_unconfigured_step() {
+    let runs = Arc::new(AtomicU32::new(0));
+    let body_runs = Arc::clone(&runs);
+    let options = durable::Options::builder()
+        .default_retry_strategy_config(RetryStrategyConfig::builder().max_attempts(1).build())
+        .build()
+        .expect("valid options");
+    let result = LocalRunner::new()
+        .options(options)
+        .run(
+            move |_event: serde_json::Value, ctx: DurableContext| {
+                let runs = Arc::clone(&body_runs);
+                async move {
+                    assert!(failing_step(&ctx, "config-step", runs).await);
+                    Ok::<_, BoxError>(())
+                }
+            },
+            serde_json::Value::Null,
+        )
+        .await
+        .expect("runner completes");
+
+    assert!(result.is_success(), "{result:?}");
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    let step = result.operation("config-step").expect("the step");
     assert!(step.failed(), "{step:?}");
 }
 
