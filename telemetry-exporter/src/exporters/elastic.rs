@@ -190,16 +190,22 @@ impl ElasticExporter {
         }
     }
 
+    /// The headers of each request: the `Content-Type` and the
+    /// `Authorization`.
+    fn request_headers(&self) -> Vec<(String, String)> {
+        vec![
+            ("Content-Type".to_owned(), "application/json".to_owned()),
+            ("Authorization".to_owned(), self.authorization()),
+        ]
+    }
+
     /// Indexes `record` and checks the status.
     async fn index(&self, record: &TelemetryRecord) -> Result<(), BoxError> {
         // The scheduler truncated the record to the size of the Array
         // rendering. So the same format is rendered here.
         let body = render_json(record, OperationsFormat::Array)?;
         let url = self.document_url(&record.execution_arn);
-        let headers = vec![
-            ("Content-Type".to_owned(), "application/json".to_owned()),
-            ("Authorization".to_owned(), self.authorization()),
-        ];
+        let headers = self.request_headers();
         let response = self
             .sender
             .send("PUT", &url, &headers, body)
@@ -294,6 +300,8 @@ impl ElasticExporterBuilder {
     /// - The document URL, which is the endpoint followed by the encoded
     ///   index name, does not parse or does not start with `http://` or
     ///   `https://`.
+    /// - The authentication is an API key and the key is not a valid header
+    ///   value, for example because it holds a line break.
     pub fn build(self) -> Result<ElasticExporter, BoxError> {
         // The exporter appends the document path to the endpoint. After a
         // query or a fragment, that path would be part of the query or the
@@ -318,9 +326,14 @@ impl ElasticExporterBuilder {
         // The document URL of each record is this URL followed by the
         // percent-encoded document id. The encoded id holds only characters
         // that are valid in a URL. So when this URL is valid, the URL of
-        // each record is valid.
-        check_request("PUT", &exporter.document_url(""), &[])
-            .map_err(|error| format!("ElasticExporter: {error}"))?;
+        // each record is valid. Each record is sent with the headers that
+        // are checked here.
+        check_request(
+            "PUT",
+            &exporter.document_url(""),
+            &exporter.request_headers(),
+        )
+        .map_err(|error| format!("ElasticExporter: {error}"))?;
         Ok(exporter)
     }
 }
@@ -547,6 +560,18 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "ElasticExporter: invalid URL: the URL must start with http:// or https://"
+        );
+    }
+
+    #[test]
+    fn an_api_key_that_is_not_a_header_value_is_a_build_error() {
+        let error = ElasticExporter::builder("https://x.example")
+            .api_key("bad\nvalue")
+            .build()
+            .expect_err("line break in the key");
+        assert_eq!(
+            error.to_string(),
+            "ElasticExporter: invalid header \"Authorization\""
         );
     }
 
