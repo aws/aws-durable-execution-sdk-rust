@@ -478,8 +478,11 @@ where
     /// On each failure the strategy receives the
     /// [`StepError`](crate::StepError) and the attempt number that just
     /// failed (attempt numbers start at 1), and returns a
-    /// [`RetryDecision`](crate::RetryDecision). If not set, the SDK default
-    /// retry strategy is used (exponential backoff, 6 attempts).
+    /// [`RetryDecision`](crate::RetryDecision). If not set, the submitter
+    /// uses the handler's
+    /// [`default_retry_strategy`](crate::OptionsBuilder::default_retry_strategy),
+    /// or the SDK default (exponential backoff, 6 attempts) when the
+    /// handler sets none.
     ///
     /// # Examples
     ///

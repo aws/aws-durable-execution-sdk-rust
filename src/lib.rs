@@ -473,6 +473,13 @@ impl RetryDecision {
 /// take a generic closure and box it here.
 pub(crate) type RetryStrategy = Box<dyn Fn(&StepError, u32) -> RetryDecision + Send + Sync>;
 
+/// The handler-level default retry strategy of
+/// [`OptionsBuilder::default_retry_strategy`], shared by the [`Options`] and
+/// every [`DurableContext`] derived from it. An `Arc` keeps both cheap to
+/// clone.
+pub(crate) type SharedRetryStrategy =
+    std::sync::Arc<dyn Fn(&StepError, u32) -> RetryDecision + Send + Sync>;
+
 /// A boxed `on_pause` hook of a step: it receives the
 /// [`StepPauseInfo`] of an accepted pause.
 ///
@@ -1265,6 +1272,7 @@ where
         plugins,
         plugin_child_operations_depth,
         default_step_semantics,
+        default_retry_strategy,
     } = options;
     // The checkpoint buffer window: a configured delay is the coalescing
     // window; without one, writes batch behind the single-writer lock with
@@ -1282,6 +1290,7 @@ where
         checkpoint_buffer_window,
         plugin_child_operations_depth,
         default_step_semantics,
+        default_retry_strategy,
         plugins.into(),
     )
 }
@@ -1298,6 +1307,7 @@ fn wrap_with_provider<F, E, Fut, O>(
     checkpoint_buffer_window: Duration,
     plugin_child_operations_depth: u32,
     default_step_semantics: StepSemantics,
+    default_retry_strategy: Option<SharedRetryStrategy>,
     plugin_factories: std::sync::Arc<plugin::Factories>,
 ) -> impl Fn(lambda_runtime::LambdaEvent<InvocationPayload>) -> BoxedInvocationFuture + Send + Sync
 where
@@ -1317,6 +1327,7 @@ where
         let handler = StdArc::clone(&handler);
         let provider = StdArc::clone(&provider);
         let plugin_factories = StdArc::clone(&plugin_factories);
+        let default_retry_strategy = default_retry_strategy.clone();
         Box::pin(async move {
             let (InvocationPayload(raw_payload), lambda_ctx) = event.into_parts();
 
@@ -1410,7 +1421,8 @@ where
                 plugin_child_operations_depth,
                 plugins.clone(),
             )
-            .with_default_step_semantics(default_step_semantics);
+            .with_default_step_semantics(default_step_semantics)
+            .with_default_retry_strategy(default_retry_strategy);
 
             // Retained past the handler move so the post-outcome flush can
             // drain the checkpoint coalescing buffer (a cheap Arc clone).
@@ -2484,6 +2496,7 @@ mod tests {
             Duration::ZERO,
             0,
             StepSemantics::default(),
+            None,
             std::sync::Arc::from(Vec::new()),
         );
         let payload = serde_json::json!({

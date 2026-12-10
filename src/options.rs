@@ -99,6 +99,8 @@ pub struct Options {
     pub(crate) plugin_child_operations_depth: u32,
     /// The semantics of every step that sets none.
     pub(crate) default_step_semantics: crate::StepSemantics,
+    /// The retry strategy of every step that sets none.
+    pub(crate) default_retry_strategy: Option<crate::SharedRetryStrategy>,
 }
 
 impl Default for Options {
@@ -121,6 +123,7 @@ impl Default for Options {
             plugins: Vec::new(),
             plugin_child_operations_depth: 0,
             default_step_semantics: crate::StepSemantics::default(),
+            default_retry_strategy: None,
         }
     }
 }
@@ -156,6 +159,13 @@ impl std::fmt::Debug for Options {
                 &self.plugin_child_operations_depth,
             )
             .field("default_step_semantics", &self.default_step_semantics)
+            .field(
+                "default_retry_strategy",
+                &self
+                    .default_retry_strategy
+                    .as_ref()
+                    .map(|_| "<retry strategy>"),
+            )
             .finish()
     }
 }
@@ -203,6 +213,7 @@ pub struct OptionsBuilder {
     plugins: PluginFactories,
     plugin_child_operations_depth: u32,
     default_step_semantics: crate::StepSemantics,
+    default_retry_strategy: Option<crate::SharedRetryStrategy>,
 }
 
 // Written by hand: `Arc<dyn ExecutionClient>` and `Arc<dyn PluginFactory>`
@@ -223,6 +234,13 @@ impl std::fmt::Debug for OptionsBuilder {
                 &self.plugin_child_operations_depth,
             )
             .field("default_step_semantics", &self.default_step_semantics)
+            .field(
+                "default_retry_strategy",
+                &self
+                    .default_retry_strategy
+                    .as_ref()
+                    .map(|_| "<retry strategy>"),
+            )
             .finish()
     }
 }
@@ -529,6 +547,45 @@ impl OptionsBuilder {
         self
     }
 
+    /// Sets the retry strategy of every step in the execution that does
+    /// not set its own with
+    /// [`StepBuilder::retry_strategy`](crate::builders::StepBuilder::retry_strategy).
+    ///
+    /// It applies to the steps of every context: the root, child contexts,
+    /// `map` items, `parallel` branches, and the submitter step of
+    /// `wait_for_callback`. A step's own retry strategy wins. Without this
+    /// setting, a step that sets none uses
+    /// [`RetryStrategyConfig::default_preset`](crate::builders::RetryStrategyConfig::default_preset).
+    /// The setting does not apply to `with_retry` blocks, which take their
+    /// own retry strategy.
+    ///
+    /// The strategy receives the [`StepError`](crate::StepError) and the
+    /// attempt number that just failed, starting at 1, and returns a
+    /// [`RetryDecision`](crate::RetryDecision). An interrupted
+    /// [`AtMostOnce`](crate::StepSemantics::AtMostOnce) attempt passes
+    /// [`StepErrorKind::Interrupted`](crate::StepErrorKind::Interrupted).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use aws_durable_execution_sdk::{Options, RetryDecision};
+    ///
+    /// // Retries are opt-in: a step that sets no strategy fails on its
+    /// // first error.
+    /// let opts = Options::builder()
+    ///     .default_retry_strategy(|_err, _attempt| RetryDecision::Stop)
+    ///     .build()
+    ///     .expect("valid config");
+    /// # drop(opts);
+    /// ```
+    pub fn default_retry_strategy<R>(mut self, strategy: R) -> Self
+    where
+        R: Fn(&crate::StepError, u32) -> crate::RetryDecision + Send + Sync + 'static,
+    {
+        self.default_retry_strategy = Some(Arc::new(strategy));
+        self
+    }
+
     /// Builds the [`Options`] from the configured values.
     ///
     /// # Errors
@@ -585,6 +642,7 @@ impl OptionsBuilder {
             plugins: self.plugins,
             plugin_child_operations_depth: self.plugin_child_operations_depth,
             default_step_semantics: self.default_step_semantics,
+            default_retry_strategy: self.default_retry_strategy,
         })
     }
 }
@@ -667,6 +725,40 @@ mod tests {
         assert_eq!(
             built.default_step_semantics,
             StepSemantics::AtLeastOnceAsync
+        );
+    }
+
+    #[test]
+    fn default_retry_strategy_is_stored() {
+        use crate::{RetryDecision, StepError};
+
+        assert!(Options::default().default_retry_strategy.is_none());
+        let built = Options::builder().build().expect("valid config");
+        assert!(built.default_retry_strategy.is_none());
+
+        let built = Options::builder()
+            .default_retry_strategy(|_err: &StepError, attempt: u32| {
+                if attempt >= 2 {
+                    RetryDecision::Stop
+                } else {
+                    RetryDecision::retry(Duration::from_secs(1))
+                }
+            })
+            .build()
+            .expect("valid config");
+        let strategy = built.default_retry_strategy.as_ref().expect("configured");
+        assert_eq!(
+            strategy(&StepError::execution_failed("boom"), 1),
+            RetryDecision::retry(Duration::from_secs(1))
+        );
+        assert_eq!(
+            strategy(&StepError::execution_failed("boom"), 2),
+            RetryDecision::Stop
+        );
+        let debug = format!("{built:?}");
+        assert!(
+            debug.contains("default_retry_strategy: Some(\"<retry strategy>\")"),
+            "{debug}"
         );
     }
 

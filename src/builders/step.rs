@@ -121,6 +121,11 @@ where
     /// failed (attempt numbers start at 1), and returns a
     /// [`RetryDecision`](crate::RetryDecision).
     ///
+    /// Without this call the step uses the execution's
+    /// [`default_retry_strategy`](crate::OptionsBuilder::default_retry_strategy),
+    /// or [`RetryStrategyConfig::default_preset`](crate::builders::RetryStrategyConfig::default_preset)
+    /// when that is not set.
+    ///
     /// # Examples
     ///
     /// ```no_run

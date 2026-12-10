@@ -77,6 +77,19 @@ Resources:
         RetentionPeriodInDays: 7
         ExecutionTimeout: 300
 
+  StepDefaultRetryStrategy:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: makefile
+    Properties:
+      CodeUri: publish/step_default_retry_strategy/
+      Handler: bootstrap
+      Description: 'Example: handler-level default retry strategy with one step opting in'
+      Role: !Ref ExecutionRoleArn
+      DurableConfig:
+        RetentionPeriodInDays: 7
+        ExecutionTimeout: 300
+
   WaitBasic:
     Type: AWS::Serverless::Function
     Metadata:
