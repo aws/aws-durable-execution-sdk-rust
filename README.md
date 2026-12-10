@@ -1658,13 +1658,11 @@ where
 ```
 
 `FileSystemSerdes` stores payloads on a durable shared filesystem (Amazon EFS
-or S3 Files mounted to Lambda). Every write goes to a new, unique file
-(atomically renamed into place) under a directory resolved from the
-`SerdesContext`, and the checkpoint envelope records which file to read on
-replay, so a retried attempt can never overwrite a file an accepted
-checkpoint references. File references are only honored from records the SDK
-itself wrote, resolved strictly under the configured base path; externally
-delivered payloads (callback completions) are always read as plain values.
+or S3 Files mounted to Lambda). Each operation has one file,
+`<base_path>/<execution directory>/<operation>.json`, and a later write for the same
+operation overwrites it (last write wins). On replay the path is rebuilt from
+the `SerdesContext` and the envelope's path is ignored; do not change
+`path_encoding` while executions are in flight. A read that overlaps a write to the same file can fail.
 Each `serialize` or
 `deserialize` call runs its complete implementation (JSON rendering or
 parsing, path resolution, and the file I/O) inside one
