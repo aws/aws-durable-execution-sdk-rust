@@ -508,6 +508,7 @@ publishes that crate when the release is published.
 | Crate | Directory | Tag |
 | --- | --- | --- |
 | `aws-durable-execution-sdk` | `.` | `v<version>` |
+| `aws-durable-execution-sdk-telemetry-exporter` | `telemetry-exporter` | `telemetry-exporter-v<version>` |
 
 A maintainer releases a version in three steps. Only members of the
 `aws-lambda-durable-functions-rust-admin` team, an owner of the SDK crate on
@@ -520,7 +521,10 @@ ruleset enforces that for every tag pattern in the table.
    `telemetry-exporter/`, so that the SDK's entry in each of the four
    lockfiles names the new version, and update the version requirement in
    the README's `[dependencies]` example when the new version no longer
-   matches it.
+   matches it. For the telemetry exporter, run the same command in
+   `telemetry-exporter/` and in `conformance/`, the two lockfiles that name
+   the exporter's version, and update the version requirements in the
+   examples of `telemetry-exporter/README.md`.
 2. After the pull request merges, tag the commit it added to `main` with an
    annotated tag, and push the tag:
 

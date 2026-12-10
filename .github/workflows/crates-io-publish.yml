@@ -13,7 +13,8 @@ name: Publish to crates.io
 # the token only to this workflow file in this repository, running in the
 # crates-io environment, and only for a crate whose trusted publisher
 # settings name both. The environment admits only tags that match its
-# rules, v* for the SDK.
+# rules: v* for the SDK and telemetry-exporter-v* for the telemetry
+# exporter.
 
 on:
   release:
@@ -73,6 +74,11 @@ jobs:
               directory=.
               package=aws-durable-execution-sdk
               version=${TAG#v}
+              ;;
+            telemetry-exporter-v[0-9]*)
+              directory=telemetry-exporter
+              package=aws-durable-execution-sdk-telemetry-exporter
+              version=${TAG#telemetry-exporter-v}
               ;;
             *)
               echo "::error::The tag $TAG does not name a crate that this workflow publishes."
