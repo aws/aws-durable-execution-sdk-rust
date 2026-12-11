@@ -341,6 +341,10 @@ pub(crate) enum ActiveBody {
     /// claim an ID on a live run only, since replay returns the recorded
     /// error without deriving it again.
     Outcome(String),
+    /// The `on_pause` hook of a paused step. The hook is not checkpointed
+    /// and does not run on replay, so a durable operation it called would
+    /// claim an ID on this invocation only and diverge after resume.
+    OnPause,
     /// No body is active: the check does nothing. A plugin wrap's `next`
     /// sets it when the code around the wrap had no value, so the code
     /// inside sees exactly what it saw without the wrap.
@@ -1152,6 +1156,10 @@ impl DurableContext {
                     "context usage error in \"{method}\": the operation was called while the \
                      SDK records the outcome of operation \"{id}\". An error's Display and \
                      source cannot call durable operations."
+                )),
+                ActiveBody::OnPause => Some(format!(
+                    "context usage error in \"{method}\": the operation was called inside an \
+                     on_pause hook. An on_pause hook cannot call durable operations."
                 )),
                 ActiveBody::Unset => None,
             })
