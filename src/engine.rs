@@ -666,8 +666,9 @@ pub(crate) struct EngineState {
 enum ReplayMode {
     /// Replay follows the next counter ID's record.
     Counter,
-    /// The last claim was an explicit ID. Replay follows that ID's own
-    /// record: it existed when the operation was claimed.
+    /// The last claim was an explicit ID. The value is whether that ID's
+    /// own record existed when the operation was claimed. The namespace
+    /// replays only when it did.
     ExplicitRecord(bool),
 }
 
@@ -739,10 +740,10 @@ impl EngineState {
     /// Claims an explicit operation ID without advancing the counter.
     ///
     /// Replay state for the operation comes from the claimed ID's own
-    /// record: the record existed when the operation was claimed, so this
-    /// invocation replays it. The claim never reads or advances the
-    /// counter, and it does not change the replay state that a later
-    /// counter claim computes.
+    /// record. If the record existed when the operation was claimed, this
+    /// invocation replays the operation. If it did not exist, the operation
+    /// runs live. The claim never reads or advances the counter, and it does
+    /// not change the replay state that a later counter claim computes.
     pub(crate) fn claim_explicit_id(&self, positional_id: &str) -> OperationId {
         let id = OperationId::new(positional_id.to_owned());
         let replaying = self.checkpoint_log.contains(id.wire());
@@ -1450,9 +1451,10 @@ mod tests {
     }
 
     /// A virtual child writes no record at its own counter ID. Its inner
-    /// operations report the enclosing context as their parent, so the
-    /// root's next counter ID has no record and the counter-only check
-    /// stays live.
+    /// operations report the enclosing context as their parent. So the
+    /// root's next counter ID, `1`, has no record, and the check starts
+    /// live. After the test mints `1`, the next counter ID is `2`, which has
+    /// a record, so the check reports replay.
     #[test]
     fn replay_mode_ignores_virtual_child_records() {
         let log = Arc::new(CheckpointLog::from_records(vec![

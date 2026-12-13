@@ -1,9 +1,11 @@
 //! Tests of the explicit-ID operation path: `claim_explicit_operation_id`
 //! and the `*_at` methods of `DurableContext`.
 //!
-//! Each test runs a handler through `LocalRunner`. A trailing one-second
-//! wait that uses a counter ID suspends the first invocation, so the next
-//! invocation replays every operation before it.
+//! Most tests run a handler through `LocalRunner`. In those tests, a
+//! trailing one-second wait that uses a counter ID suspends the first
+//! invocation, so the next invocation replays every operation before it.
+//! A few tests use `test_context` directly, or suspend on the operation
+//! under test instead of a trailing wait.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

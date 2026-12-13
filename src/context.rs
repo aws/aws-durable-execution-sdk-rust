@@ -1190,8 +1190,10 @@ impl DurableContext {
     /// record through `checkpoint_view_validated`, which looks the record
     /// up by the operation's ID and checks its name, type and subtype.
     /// A child context, map or parallel created under `id` has its own
-    /// counter that starts at `id`. That namespace takes its replay state
-    /// from its own first claim, not from this claim.
+    /// counter that starts at `id`. That namespace does not inherit the
+    /// replay state of this claim. It uses the replay rule chosen when it is
+    /// created: the counter rule, or its own container record for a child
+    /// created with `replay_from_own_record`.
     #[cfg_attr(
         not(all(test, feature = "test-util")),
         expect(dead_code, reason = "the first caller outside tests is a later task")
