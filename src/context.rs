@@ -908,11 +908,52 @@ impl DurableContext {
         name: Option<&str>,
         rebuilding: bool,
     ) -> Self {
-        let wire_id = crate::engine::compute_wire_id_public(parent_positional_id);
-        let engine = Arc::new(EngineState::new_child(
+        self.new_child_inner(parent_positional_id, name, rebuilding, None)
+    }
+
+    /// [`Self::new_child`] for a container whose body holds only
+    /// explicit-ID operations.
+    ///
+    /// Such a body never advances the child namespace's counter, so the
+    /// counter cannot tell whether the body ran before.
+    /// `own_record_existed` says whether the container's own record existed
+    /// at the start of this invocation. When it did, the child namespace is
+    /// replaying at body entry: its span and user-function hooks report
+    /// replay, and the replay filter hides the body's logs. The first claim
+    /// inside the body then refreshes the replay state from its own ID, as
+    /// any explicit or counter claim does.
+    pub(crate) fn new_child_replay_from_own_record(
+        &self,
+        parent_positional_id: &str,
+        name: Option<&str>,
+        own_record_existed: bool,
+        rebuilding: bool,
+    ) -> Self {
+        self.new_child_inner(
             parent_positional_id,
-            Arc::clone(&self.inner.engine.checkpoint_log),
-        ));
+            name,
+            rebuilding,
+            Some(own_record_existed),
+        )
+    }
+
+    fn new_child_inner(
+        &self,
+        parent_positional_id: &str,
+        name: Option<&str>,
+        rebuilding: bool,
+        replay_from_own_record: Option<bool>,
+    ) -> Self {
+        let wire_id = crate::engine::compute_wire_id_public(parent_positional_id);
+        let checkpoint_log = Arc::clone(&self.inner.engine.checkpoint_log);
+        let engine = Arc::new(match replay_from_own_record {
+            Some(own_record_existed) => EngineState::new_child_replay_from_own_record(
+                parent_positional_id,
+                checkpoint_log,
+                own_record_existed,
+            ),
+            None => EngineState::new_child(parent_positional_id, checkpoint_log),
+        });
         // The child namespace has its own replay high-water mark: nested
         // operations can still be replaying while the parent is already
         // live. Give it its own span, initialized from the CHILD engine's
@@ -969,9 +1010,9 @@ impl DurableContext {
     /// `operationId`.
     pub(crate) fn new_virtual_child(&self, child_positional_id: &str, name: Option<&str>) -> Self {
         let wire_id = crate::engine::compute_wire_id_public(child_positional_id);
-        let engine = Arc::new(EngineState::new_forwarding_claims(
+        let engine = Arc::new(EngineState::new_child(
             child_positional_id,
-            &self.inner.engine,
+            Arc::clone(&self.inner.engine.checkpoint_log),
         ));
         // The virtual namespace has its own replay high-water mark, so it
         // gets its own span, a child of the current span, as a child from
@@ -1261,9 +1302,9 @@ impl DurableContext {
         parent_wire_id_override: &str,
         name: Option<&str>,
     ) -> Self {
-        let engine = Arc::new(EngineState::new_forwarding_claims(
+        let engine = Arc::new(EngineState::new_child(
             child_positional_id,
-            &self.inner.engine,
+            Arc::clone(&self.inner.engine.checkpoint_log),
         ));
         // A flat branch has its own namespace and replay high-water mark,
         // so it gets its own span, a child of the current span, as a child
@@ -3525,6 +3566,10 @@ impl DurableContext {
     /// keeps its own inner callback and submitter step. So the history has
     /// the two-level wait-for-callback shape.
     ///
+    /// The outer container's body holds only this explicit-ID operation.
+    /// Its child namespace therefore starts replay from the container's
+    /// own record, so a resumed body enters replay before its first claim.
+    ///
     /// The child context normally wraps a failed callback in
     /// `ChildContext(ChildFailed)`. The returned future maps that wrapper
     /// back to the native callback error, on live runs and on replay.
@@ -3554,6 +3599,7 @@ impl DurableContext {
             })
             .name(name)
             .sub_type(crate::OperationSubType::CALLBACK)
+            .replay_from_own_record()
             .future();
         future.map_output(|result| result.map_err(crate::callback::wfcb_failure_from_child))
     }

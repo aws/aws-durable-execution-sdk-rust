@@ -60,6 +60,9 @@ pub(crate) struct ChildExecution<O, F, S> {
     pub(crate) user_function: UserFunctionPolicy,
     /// The payload of an oversized result's record; `None` records `""`.
     pub(crate) summary: Option<ChildSummary<O>>,
+    /// Whether the body holds only explicit-ID operations. Then the child
+    /// namespace starts replay from the container's own record.
+    pub(crate) replay_from_own_record: bool,
     pub(crate) _marker: std::marker::PhantomData<fn() -> O>,
 }
 
@@ -205,6 +208,7 @@ where
             closure,
             user_function,
             summary,
+            replay_from_own_record,
             _marker,
         } = self;
         let core = ChildCore {
@@ -214,6 +218,7 @@ where
             sub_type,
             serdes,
             summary,
+            replay_from_own_record,
             _marker: std::marker::PhantomData,
         };
         (core, closure, user_function)
@@ -310,6 +315,8 @@ struct ChildCore<O, S> {
     sub_type: crate::OperationSubType,
     serdes: S,
     summary: Option<ChildSummary<O>>,
+    /// Whether the body holds only explicit-ID operations.
+    replay_from_own_record: bool,
     _marker: std::marker::PhantomData<fn() -> O>,
 }
 
@@ -432,6 +439,11 @@ where
         let serdes_ctx = SerdesContext::new(&wire_id, self.ctx.execution_arn());
 
         let mut mode = ChildRunMode::Live;
+        let replay_from_own_record = self.replay_from_own_record;
+        // Whether the container's own record existed at the start of this
+        // invocation. `Queued` means no record existed, so this is the
+        // first invocation that runs the body.
+        let own_record_existed = matches!(started, StartStep::Recorded(_));
         // The info `on_operation_start` received, when it fired: the start
         // step built it from the same fields (see `ChildCore::start`).
         let mut start_info = None;
@@ -498,11 +510,17 @@ where
             summary,
             ..
         } = self;
-        let child_ctx = ctx.new_child_rebuilding(
-            &positional_id,
-            name.as_deref(),
-            mode == ChildRunMode::Reconstruct,
-        );
+        let rebuilding = mode == ChildRunMode::Reconstruct;
+        let child_ctx = if replay_from_own_record {
+            ctx.new_child_replay_from_own_record(
+                &positional_id,
+                name.as_deref(),
+                own_record_existed,
+                rebuilding,
+            )
+        } else {
+            ctx.new_child_rebuilding(&positional_id, name.as_deref(), rebuilding)
+        };
 
         // A reconstruction fires no start hook; its info is never read,
         // because only a live body reaches the runner.

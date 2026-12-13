@@ -4,8 +4,8 @@
 //! This module is a private engine concern: nothing here is part of the
 //! public API surface.
 
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -625,117 +625,6 @@ impl CheckpointLog {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         !guard.by_wire_id.is_empty()
     }
-
-    /// Returns the wire IDs of the explicit-ID records directly under a
-    /// namespace.
-    ///
-    /// A record is direct when its parent is `parent_wire_id` (`None` for
-    /// the root). A direct record is counter-derived when its logical ID is
-    /// a counter ID of the namespace or starts with a counter ID followed by
-    /// `-`. Counter-derived records belong to the namespace's counter
-    /// operations or to virtual and flat children: a virtual or flat child
-    /// writes no record at its own counter ID, and its operations report
-    /// this namespace's parent, so they are direct records here. Every
-    /// other direct record is explicit.
-    ///
-    /// The log stores wire IDs, so the scan hashes the logical IDs of the
-    /// counter paths that can produce direct records. It starts at the
-    /// namespace's counter IDs. A counter ID with no direct record may be a
-    /// virtual or flat child, so the scan continues with that child's
-    /// counter IDs. A counter ID with a direct record is a normal
-    /// operation, and its children report its own wire ID as their parent,
-    /// so the scan does not continue there. The scan stops when it has
-    /// removed every direct record, when it reaches the counter or depth
-    /// bounds, or when it has hashed `DESCENDANT_SCAN_LIMIT` candidates.
-    fn explicit_record_ids(&self, prefix: &str, parent_wire_id: Option<&str>) -> HashSet<String> {
-        /// Counter positions the scan visits for one namespace.
-        const COUNTER_SCAN_LIMIT: usize = 4096;
-        /// Child counter positions the scan visits beyond the direct
-        /// records, to cover virtual children that wrote no record.
-        const CHILD_SCAN_SLACK: usize = 128;
-        /// Candidate IDs the scan hashes for one namespace.
-        const DESCENDANT_SCAN_LIMIT: usize = 50_000;
-        /// Direct records above which an unfinished scan keeps the
-        /// previous behavior instead of a partly classified set.
-        const PARTIAL_SCAN_FALLBACK: usize = 32;
-        /// Virtual or flat nesting levels the scan follows.
-        const DESCENDANT_DEPTH_LIMIT: usize = 8;
-
-        let guard = self
-            .records
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut direct: HashSet<String> = guard
-            .by_wire_id
-            .iter()
-            .filter(|(_, stored)| stored.record.parent_id.as_deref() == parent_wire_id)
-            .map(|(wire_id, _)| wire_id.clone())
-            .collect();
-        let counter = IdCounter::new(prefix.to_owned());
-        for _ in 0..direct.len() {
-            if direct.is_empty() {
-                break;
-            }
-            direct.remove(counter.mint().wire());
-        }
-        if direct.is_empty() {
-            return direct;
-        }
-
-        let before_scan = direct.clone();
-        let child_scan = direct.len().saturating_add(CHILD_SCAN_SLACK);
-        let mut budget = DESCENDANT_SCAN_LIMIT;
-        let mut pending = std::collections::VecDeque::from([(prefix.to_owned(), 0usize)]);
-        while let Some((parent, depth)) = pending.pop_front() {
-            if direct.is_empty() {
-                break;
-            }
-            if budget == 0 {
-                // A large namespace keeps the previous behavior when the
-                // scan does not finish, rather than a partly classified
-                // set. A small set can keep the records the scan proved
-                // counter-derived removed.
-                return if before_scan.len() > PARTIAL_SCAN_FALLBACK {
-                    before_scan
-                } else {
-                    direct
-                };
-            }
-            if depth >= DESCENDANT_DEPTH_LIMIT {
-                continue;
-            }
-            let counter = IdCounter::new(parent);
-            let limit = if depth == 0 {
-                COUNTER_SCAN_LIMIT
-            } else {
-                child_scan
-            };
-            for _ in 0..limit {
-                if direct.is_empty() {
-                    break;
-                }
-                if budget == 0 {
-                    return if before_scan.len() > PARTIAL_SCAN_FALLBACK {
-                        before_scan
-                    } else {
-                        direct
-                    };
-                }
-                budget -= 1;
-                let id = counter.mint();
-                if direct.remove(id.wire()) {
-                    // A counter operation writes its own record. Its
-                    // children report its wire ID as their parent, so they
-                    // are not direct records of this namespace.
-                    continue;
-                }
-                // No record at this counter ID. It may be a virtual or
-                // flat child, whose operations are direct records here.
-                pending.push_back((id.positional().to_owned(), depth + 1));
-            }
-        }
-        direct
-    }
 }
 
 #[cfg(test)]
@@ -764,23 +653,28 @@ pub(crate) struct EngineState {
     pub(crate) id_counter: IdCounter,
     /// The checkpoint log for replay pairing.
     pub(crate) checkpoint_log: Arc<CheckpointLog>,
-    /// Direct records this namespace had not claimed when it was created.
-    ///
-    /// An explicit-ID operation does not advance the counter, so the next
-    /// counter ID cannot show whether the execution already replayed it.
-    /// This set holds the direct records that existed when the namespace
-    /// started. Each claim removes its own record.
-    unclaimed_replay_records: Arc<Mutex<HashSet<String>>>,
-    /// The set a virtual or flat child's claims also remove from: the set
-    /// of the nearest enclosing context with its own record parent. `None`
-    /// for every other context.
-    forward_claims_to: Option<Arc<Mutex<HashSet<String>>>>,
+    /// Replay state that the next counter ID does not describe.
+    replay_mode: Mutex<ReplayMode>,
+}
+
+/// The replay state of a namespace.
+///
+/// Counter operations use the next counter ID's record, as the native
+/// SDK does. An explicit-ID operation does not advance the counter, so its
+/// claim records whether its own record already existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayMode {
+    /// Replay follows the next counter ID's record.
+    Counter,
+    /// The last claim was an explicit ID. Replay follows that ID's own
+    /// record: it existed when the operation was claimed.
+    ExplicitRecord(bool),
 }
 
 impl EngineState {
     /// Creates engine state for a root context.
     pub(crate) fn new_root(checkpoint_log: Arc<CheckpointLog>) -> Self {
-        Self::new_with_replay_parent(String::new(), checkpoint_log, None)
+        Self::new_with_replay_mode("", checkpoint_log, ReplayMode::Counter)
     }
 
     /// Creates engine state for a child context whose prefix is the parent
@@ -789,74 +683,71 @@ impl EngineState {
         parent_positional_id: &str,
         checkpoint_log: Arc<CheckpointLog>,
     ) -> Self {
-        let parent_wire_id = compute_wire_id(parent_positional_id);
-        Self::new_with_replay_parent(
-            parent_positional_id.to_owned(),
+        Self::new_with_replay_mode(parent_positional_id, checkpoint_log, ReplayMode::Counter)
+    }
+
+    /// Creates engine state for a container whose body holds only
+    /// explicit-ID operations.
+    ///
+    /// Such a body never advances the child namespace's counter, so the
+    /// counter cannot tell whether the body ran before. `own_record_existed`
+    /// says whether the container's own record existed at the start of this
+    /// invocation. When it did, the child namespace is replaying at body
+    /// entry. The first claim inside the body then refreshes the state from
+    /// its own ID, as any explicit or counter claim does.
+    pub(crate) fn new_child_replay_from_own_record(
+        parent_positional_id: &str,
+        checkpoint_log: Arc<CheckpointLog>,
+        own_record_existed: bool,
+    ) -> Self {
+        Self::new_with_replay_mode(
+            parent_positional_id,
             checkpoint_log,
-            Some(&parent_wire_id),
+            ReplayMode::ExplicitRecord(own_record_existed),
         )
     }
 
-    /// Creates engine state for a virtual or flat child of `parent`.
-    ///
-    /// Such a child reports a parent other than its own operation. So its
-    /// records are direct records of the nearest enclosing context that
-    /// writes records under its own ID, and they cannot be told apart from
-    /// that context's other records. So the child's own replay mode uses
-    /// only its counter, and its claims remove their records from the
-    /// enclosing context's set. An explicit-ID operation directly inside
-    /// such a child therefore does not turn the child's own replay mode on.
-    pub(crate) fn new_forwarding_claims(parent_positional_id: &str, parent: &Self) -> Self {
-        let forward = parent
-            .forward_claims_to
-            .clone()
-            .unwrap_or_else(|| Arc::clone(&parent.unclaimed_replay_records));
+    fn new_with_replay_mode(
+        parent_positional_id: &str,
+        checkpoint_log: Arc<CheckpointLog>,
+        replay_mode: ReplayMode,
+    ) -> Self {
         Self {
             id_counter: IdCounter::child(parent_positional_id),
-            checkpoint_log: Arc::clone(&parent.checkpoint_log),
-            unclaimed_replay_records: Arc::new(Mutex::new(HashSet::new())),
-            forward_claims_to: Some(forward),
-        }
-    }
-
-    /// Creates engine state whose direct records report `replay_parent_wire`
-    /// as their parent. `None` selects the root's direct records.
-    fn new_with_replay_parent(
-        parent_positional_id: String,
-        checkpoint_log: Arc<CheckpointLog>,
-        replay_parent_wire: Option<&str>,
-    ) -> Self {
-        let unclaimed =
-            checkpoint_log.explicit_record_ids(&parent_positional_id, replay_parent_wire);
-        Self {
-            id_counter: IdCounter::new(parent_positional_id),
             checkpoint_log,
-            unclaimed_replay_records: Arc::new(Mutex::new(unclaimed)),
-            forward_claims_to: None,
+            replay_mode: Mutex::new(replay_mode),
         }
     }
 
     /// Mints the next operation ID for this context.
+    ///
+    /// The namespace returns to counter replay mode: an explicit claim's
+    /// own-record state applies only until the next counter claim.
     pub(crate) fn mint_id(&self) -> OperationId {
         let id = self.id_counter.mint();
-        self.note_claimed(id.wire());
+        *self
+            .replay_mode
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ReplayMode::Counter;
         id
     }
 
     /// Claims an explicit operation ID without advancing the counter.
+    ///
+    /// Replay state for the operation comes from the claimed ID's own
+    /// record: the record existed when the operation was claimed, so this
+    /// invocation replays it. The claim never reads or advances the
+    /// counter, and it does not change the replay state that a later
+    /// counter claim computes.
     pub(crate) fn claim_explicit_id(&self, positional_id: &str) -> OperationId {
         let id = OperationId::new(positional_id.to_owned());
-        self.note_claimed(id.wire());
+        let replaying = self.checkpoint_log.contains(id.wire());
+        *self
+            .replay_mode
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            ReplayMode::ExplicitRecord(replaying);
         id
-    }
-
-    /// Removes a claimed operation's record from the replay high-water set.
-    fn note_claimed(&self, wire_id: &str) {
-        for set in std::iter::once(&self.unclaimed_replay_records).chain(&self.forward_claims_to) {
-            set.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(wire_id);
-        }
     }
 
     /// Determines whether the context is in replay mode for the given
@@ -885,28 +776,32 @@ impl EngineState {
     /// operations. The context transitions to live mode when the next ID
     /// to be minted has no record at all.
     ///
-    /// An explicit-ID operation does not advance the counter, so its record
-    /// is absent from that check. The direct-record set covers it. The
-    /// namespace starts with the direct records that already existed, and
-    /// each claim removes its own record. Any remaining record means the
-    /// prior invocation reached an operation this invocation has not
-    /// claimed yet. Records first written by this invocation are not in
-    /// the set, so live work never turns replay mode on.
+    /// An explicit-ID operation does not advance the counter, so its claim
+    /// sets the replay state from its own record instead. That state holds
+    /// until the next claim. A container whose body holds only explicit-ID
+    /// operations starts from its own record in the same way.
+    ///
+    /// A root or normal child whose only operations are explicit-ID calls
+    /// therefore enters replay at its first explicit claim, not at body
+    /// entry. Public callers cannot create such a context: explicit IDs
+    /// are reachable only through SDK-internal containers, which set
+    /// `replay_from_own_record` when their body is explicit-only.
     pub(crate) fn is_replaying(&self) -> bool {
-        let has_unclaimed = !self
-            .unclaimed_replay_records
+        match *self
+            .replay_mode
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty();
-        if has_unclaimed {
-            return true;
+        {
+            ReplayMode::ExplicitRecord(replaying) => replaying,
+            ReplayMode::Counter => {
+                if !self.checkpoint_log.has_records() {
+                    return false;
+                }
+                let next_positional = self.id_counter.peek_next();
+                let next_wire = compute_wire_id(&next_positional);
+                self.checkpoint_log.contains(&next_wire)
+            }
         }
-        if !self.checkpoint_log.has_records() {
-            return false;
-        }
-        let next_positional = self.id_counter.peek_next();
-        let next_wire = compute_wire_id(&next_positional);
-        self.checkpoint_log.contains(&next_wire)
     }
 }
 
@@ -1552,10 +1447,9 @@ mod tests {
     }
 
     /// A virtual child writes no record at its own counter ID. Its inner
-    /// operations report the enclosing context as their parent, so they
-    /// are direct records of the root. The replay scan must exclude them,
-    /// or a handler that uses only native operations enters replay mode
-    /// where the counter-only check stays live.
+    /// operations report the enclosing context as their parent, so the
+    /// root's next counter ID has no record and the counter-only check
+    /// stays live.
     #[test]
     fn replay_mode_ignores_virtual_child_records() {
         let log = Arc::new(CheckpointLog::from_records(vec![
@@ -1571,20 +1465,65 @@ mod tests {
         assert!(engine.is_replaying());
     }
 
-    /// An explicit-ID record is not counter-derived, so it keeps the
-    /// context in replay mode until its claim.
+    /// An explicit claim takes its replay state from its own record. The
+    /// next counter claim returns to the counter rule.
     #[test]
-    fn replay_mode_tracks_explicit_records_beside_virtual_children() {
+    fn explicit_claim_refreshes_replay_from_its_own_record() {
         let log = Arc::new(CheckpointLog::from_records(vec![
             (compute_wire_id("1-1"), full_record()),
             (compute_wire_id("order-1"), full_record()),
         ]));
 
         let engine = EngineState::new_root(Arc::clone(&log));
-        assert!(engine.is_replaying());
+        // The root's next counter ID "1" has no record, so it starts live.
+        assert!(!engine.is_replaying());
 
         let id = engine.claim_explicit_id("order-1");
         assert_eq!(id.positional(), "order-1");
+        assert!(engine.is_replaying());
+
+        let counter = engine.mint_id();
+        assert_eq!(counter.positional(), "1");
+        // The next counter ID "2" has no record, so the context is live.
         assert!(!engine.is_replaying());
+    }
+
+    /// An explicit ID that is also a counter path uses its own record, and
+    /// leaves the counter for later counter claims.
+    #[test]
+    fn explicit_claim_may_equal_a_counter_path() {
+        let log = Arc::new(CheckpointLog::from_records(vec![(
+            compute_wire_id("1-1"),
+            full_record(),
+        )]));
+
+        let engine = EngineState::new_root(Arc::clone(&log));
+        assert!(!engine.is_replaying());
+
+        let id = engine.claim_explicit_id("1-1");
+        assert_eq!(id.positional(), "1-1");
+        assert!(engine.is_replaying());
+
+        // The counter did not advance, and its replay state is its own.
+        let counter = engine.mint_id();
+        assert_eq!(counter.positional(), "1");
+        assert!(!engine.is_replaying());
+    }
+
+    /// A container whose body holds only explicit-ID operations starts
+    /// replay from its own record.
+    #[test]
+    fn child_replay_starts_from_the_container_record() {
+        let log = Arc::new(CheckpointLog::from_records(vec![(
+            compute_wire_id("order-1-1"),
+            full_record(),
+        )]));
+
+        let replayed =
+            EngineState::new_child_replay_from_own_record("order-1", Arc::clone(&log), true);
+        assert!(replayed.is_replaying());
+
+        let live = EngineState::new_child_replay_from_own_record("order-1", log, false);
+        assert!(!live.is_replaying());
     }
 }

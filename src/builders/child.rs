@@ -57,6 +57,9 @@ pub struct ChildBuilder<O, F, Fut, S = JsonSerdes> {
     /// Whether the child is a virtual child context, which writes no
     /// record of its own.
     is_virtual: bool,
+    /// Whether the body holds only explicit-ID operations, so the child
+    /// namespace starts replay from the container's own record.
+    replay_from_own_record: bool,
     _marker: PhantomData<fn() -> (O, Fut)>,
 }
 
@@ -87,6 +90,7 @@ where
             user_function: crate::child::UserFunctionPolicy::Hooks,
             summary: None,
             is_virtual: false,
+            replay_from_own_record: false,
             _marker: PhantomData,
         }
     }
@@ -104,6 +108,18 @@ where
     /// function, as JS wraps only that block.
     pub(crate) fn without_user_function(mut self) -> Self {
         self.user_function = crate::child::UserFunctionPolicy::None;
+        self
+    }
+
+    /// Marks the body as one that holds only explicit-ID operations.
+    ///
+    /// Such a body never advances the child namespace's counter, so the
+    /// child namespace starts replay from the container's own record:
+    /// when that record existed at the start of this invocation, the body
+    /// runs in replay mode from its first line. See
+    /// [`DurableContext::new_child_replay_from_own_record`].
+    pub(crate) fn replay_from_own_record(mut self) -> Self {
+        self.replay_from_own_record = true;
         self
     }
 
@@ -180,6 +196,7 @@ where
             user_function: self.user_function,
             summary: self.summary,
             is_virtual: self.is_virtual,
+            replay_from_own_record: self.replay_from_own_record,
             _marker: PhantomData,
         }
     }
@@ -418,6 +435,7 @@ where
             closure: self.closure,
             user_function: self.user_function,
             summary: self.summary,
+            replay_from_own_record: self.replay_from_own_record,
             _marker: PhantomData,
         };
 
@@ -457,6 +475,7 @@ where
             closure: self.closure,
             user_function: self.user_function,
             summary: None,
+            replay_from_own_record: self.replay_from_own_record,
             _marker: PhantomData,
         };
         DurableFuture::for_operation(&execution.ctx.clone(), execution.execute_virtual())
