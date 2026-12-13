@@ -666,9 +666,12 @@ pub(crate) struct EngineState {
 enum ReplayMode {
     /// Replay follows the next counter ID's record.
     Counter,
-    /// The last claim was an explicit ID. The value is whether that ID's
-    /// own record existed when the operation was claimed. The namespace
-    /// replays only when it did.
+    /// Replay follows one specific record, not the next counter ID. The
+    /// namespace replays only when that record existed. After an explicit
+    /// claim, the value is whether the claimed ID's own record existed. For
+    /// a child created with `replay_from_own_record`, the value starts as
+    /// whether the container's own record existed at the start of the
+    /// invocation.
     ExplicitRecord(bool),
 }
 
