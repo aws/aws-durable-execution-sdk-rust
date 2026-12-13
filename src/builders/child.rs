@@ -57,8 +57,8 @@ pub struct ChildBuilder<O, F, Fut, S = JsonSerdes> {
     /// Whether the child is a virtual child context, which writes no
     /// record of its own.
     is_virtual: bool,
-    /// Whether the body holds only explicit-ID operations, so the child
-    /// namespace starts replay from the container's own record.
+    /// Whether the child namespace starts replay at body entry from the
+    /// container's own record.
     replay_from_own_record: bool,
     _marker: PhantomData<fn() -> (O, Fut)>,
 }
@@ -111,12 +111,14 @@ where
         self
     }
 
-    /// Marks the body as one that holds only explicit-ID operations.
+    /// Starts the child namespace in replay at body entry when the
+    /// container's own record existed at the start of this invocation.
     ///
-    /// Such a body never advances the child namespace's counter, so the
-    /// child namespace starts replay from the container's own record:
-    /// when that record existed at the start of this invocation, the body
-    /// runs in replay mode from its first line. See
+    /// A body with only explicit-ID operations does not advance the child
+    /// namespace's counter. The counter therefore cannot tell whether the
+    /// body ran before. This option uses the container's own record
+    /// instead. The first claim inside the body then sets replay for its
+    /// own operation. See
     /// [`DurableContext::new_child_replay_from_own_record`].
     pub(crate) fn replay_from_own_record(mut self) -> Self {
         self.replay_from_own_record = true;

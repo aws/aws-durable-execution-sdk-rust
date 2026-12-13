@@ -686,15 +686,19 @@ impl EngineState {
         Self::new_with_replay_mode(parent_positional_id, checkpoint_log, ReplayMode::Counter)
     }
 
-    /// Creates engine state for a container whose body holds only
-    /// explicit-ID operations.
+    /// Creates engine state for a child context whose replay mode at body
+    /// entry comes from the container's own record.
     ///
-    /// Such a body never advances the child namespace's counter, so the
-    /// counter cannot tell whether the body ran before. `own_record_existed`
-    /// says whether the container's own record existed at the start of this
-    /// invocation. When it did, the child namespace is replaying at body
-    /// entry. The first claim inside the body then refreshes the state from
-    /// its own ID, as any explicit or counter claim does.
+    /// A body with only explicit-ID operations does not advance the child
+    /// namespace's counter. The counter therefore cannot tell whether the
+    /// body ran before. `own_record_existed` says whether the container's
+    /// own record existed at the start of this invocation. When it did, the
+    /// child namespace is replaying at body entry. The first claim inside
+    /// the body then sets replay for its own operation: an explicit claim
+    /// uses the claimed ID's record, and a counter claim uses the next
+    /// counter ID's record. The body may contain counter operations, as
+    /// `callback_at` does. This option only decides replay mode at body
+    /// entry.
     pub(crate) fn new_child_replay_from_own_record(
         parent_positional_id: &str,
         checkpoint_log: Arc<CheckpointLog>,
@@ -778,14 +782,13 @@ impl EngineState {
     ///
     /// An explicit-ID operation does not advance the counter, so its claim
     /// sets the replay state from its own record instead. That state holds
-    /// until the next claim. A container whose body holds only explicit-ID
-    /// operations starts from its own record in the same way.
+    /// until the next claim. A container created with
+    /// `replay_from_own_record` starts from its own record in the same way.
     ///
     /// A root or normal child whose only operations are explicit-ID calls
     /// therefore enters replay at its first explicit claim, not at body
     /// entry. Public callers cannot create such a context: explicit IDs
-    /// are reachable only through SDK-internal containers, which set
-    /// `replay_from_own_record` when their body is explicit-only.
+    /// are reachable only through SDK-internal containers.
     pub(crate) fn is_replaying(&self) -> bool {
         match *self
             .replay_mode

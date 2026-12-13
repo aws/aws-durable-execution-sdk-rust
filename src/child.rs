@@ -60,8 +60,8 @@ pub(crate) struct ChildExecution<O, F, S> {
     pub(crate) user_function: UserFunctionPolicy,
     /// The payload of an oversized result's record; `None` records `""`.
     pub(crate) summary: Option<ChildSummary<O>>,
-    /// Whether the body holds only explicit-ID operations. Then the child
-    /// namespace starts replay from the container's own record.
+    /// Whether the child namespace starts replay at body entry from the
+    /// container's own record.
     pub(crate) replay_from_own_record: bool,
     pub(crate) _marker: std::marker::PhantomData<fn() -> O>,
 }
@@ -315,7 +315,8 @@ struct ChildCore<O, S> {
     sub_type: crate::OperationSubType,
     serdes: S,
     summary: Option<ChildSummary<O>>,
-    /// Whether the body holds only explicit-ID operations.
+    /// Whether the child namespace starts replay at body entry from the
+    /// container's own record.
     replay_from_own_record: bool,
     _marker: std::marker::PhantomData<fn() -> O>,
 }

@@ -911,17 +911,19 @@ impl DurableContext {
         self.new_child_inner(parent_positional_id, name, rebuilding, None)
     }
 
-    /// [`Self::new_child`] for a container whose body holds only
-    /// explicit-ID operations.
+    /// [`Self::new_child`] for a container whose replay mode at body entry
+    /// comes from its own record.
     ///
-    /// Such a body never advances the child namespace's counter, so the
-    /// counter cannot tell whether the body ran before.
-    /// `own_record_existed` says whether the container's own record existed
-    /// at the start of this invocation. When it did, the child namespace is
-    /// replaying at body entry: its span and user-function hooks report
-    /// replay, and the replay filter hides the body's logs. The first claim
-    /// inside the body then refreshes the replay state from its own ID, as
-    /// any explicit or counter claim does.
+    /// A body with only explicit-ID operations does not advance the child
+    /// namespace's counter. The counter therefore cannot tell whether the
+    /// body ran before. `own_record_existed` says whether the container's
+    /// own record existed at the start of this invocation. When it did, the
+    /// child namespace is replaying at body entry: its span and
+    /// user-function hooks report replay, and the replay filter hides the
+    /// body's logs. The first claim inside the body then sets replay for
+    /// its own operation from its own ID's record or from the next counter
+    /// ID's record. The body may contain counter operations, as
+    /// `callback_at` does.
     pub(crate) fn new_child_replay_from_own_record(
         &self,
         parent_positional_id: &str,
@@ -1112,11 +1114,10 @@ impl DurableContext {
     /// Mints the next operation ID (internal engine concern).
     ///
     /// Also re-records THIS namespace's span `isReplay` flag after the
-    /// claim. The replay high-water set covers explicit-ID records, while
-    /// the counter check covers counter records. This keeps replay-aware
-    /// log filters (see `tracing_layer::ReplayFilterLayer`) in step with
-    /// the live replay status as each namespace crosses its own high-water
-    /// mark.
+    /// claim. The claim returns the namespace to counter replay: replay
+    /// follows the next counter ID's record. This keeps replay-aware log
+    /// filters (see `tracing_layer::ReplayFilterLayer`) in step with the
+    /// live replay status of each namespace.
     pub(crate) fn mint_id(&self) -> OperationId {
         let id = self.inner.engine.mint_id();
         self.inner.replay_span.record(
@@ -1181,18 +1182,16 @@ impl DurableContext {
     /// operation is keyed by the hash of `id`.
     ///
     /// This skips [`Self::mint_id`], and with it the counter advance, so the
-    /// counter IDs of this context's other operations do not change. It
-    /// still refreshes the namespace span's `isReplay` flag after recording
-    /// the claim against the replay high-water set. The set holds the
-    /// explicit records that existed when this namespace started, because
-    /// an explicit-ID operation has no counter position to represent it.
+    /// counter IDs of this context's other operations do not change. The
+    /// claim sets replay for this one operation from the claimed ID's own
+    /// record. It never reads or advances the counter. It then re-records
+    /// the namespace span's `isReplay` flag from that state.
     /// Replay finds the operation by `id`: each operation reads its own
     /// record through `checkpoint_view_validated`, which looks the record
     /// up by the operation's ID and checks its name, type and subtype.
-    /// Nothing on that path peeks the counter. A child context, map or
-    /// parallel created under `id` has its own counter that starts at `id`,
-    /// so its replay mode also sees the explicit records directly under
-    /// that child.
+    /// A child context, map or parallel created under `id` has its own
+    /// counter that starts at `id`. That namespace takes its replay state
+    /// from its own first claim, not from this claim.
     #[cfg_attr(
         not(all(test, feature = "test-util")),
         expect(dead_code, reason = "the first caller outside tests is a later task")
@@ -2974,12 +2973,16 @@ impl DurableContext {
     /// Returns whether the current invocation is in replay mode.
     ///
     /// During replay, previously-checkpointed operation results are returned
-    /// without re-execution. Replay mode lasts while the next operation to
-    /// be claimed was already claimed by a prior invocation, including a
-    /// started-but-unfinished child context, map, or parallel parent that
-    /// the resumed invocation re-enters to replay its nested operations.
-    /// An explicit-ID operation does not advance the counter, so the SDK
-    /// also tracks the explicit records that existed before this
+    /// without re-execution. A counter operation replays while the next
+    /// operation to be claimed was already claimed by a prior invocation.
+    /// This includes a started-but-unfinished child context, map, or
+    /// parallel parent that the resumed invocation re-enters to replay its
+    /// nested operations. An explicit-ID operation sets replay for itself
+    /// from the claimed ID's own record. It never reads or advances the
+    /// counter. So a root or normal child with only explicit-ID calls
+    /// enters replay at its first explicit claim, not at body entry. A
+    /// child created with `replay_from_own_record` replays at body entry
+    /// when the container's own record existed at the start of the
     /// invocation. User code can use this flag to suppress duplicate side
     /// effects (e.g., logging) during replay.
     ///
@@ -3566,9 +3569,10 @@ impl DurableContext {
     /// keeps its own inner callback and submitter step. So the history has
     /// the two-level wait-for-callback shape.
     ///
-    /// The outer container's body holds only this explicit-ID operation.
-    /// Its child namespace therefore starts replay from the container's
-    /// own record, so a resumed body enters replay before its first claim.
+    /// The outer container's body runs a counter-based
+    /// `wait_for_callback`. The child namespace still starts replay from
+    /// the container's own record, so a resumed body enters replay before
+    /// its first claim.
     ///
     /// The child context normally wraps a failed callback in
     /// `ChildContext(ChildFailed)`. The returned future maps that wrapper
