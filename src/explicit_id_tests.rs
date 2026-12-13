@@ -896,6 +896,100 @@ async fn explicit_only_context_enters_replay_mode() {
     assert_eq!(everything.matches("execution_resumed").count(), 1);
 }
 
+/// A virtual child writes its inner records directly under the enclosing
+/// context. A handler that uses only native operations must keep the
+/// counter-only replay behavior: the entry flag stays live on resume, the
+/// entry log repeats, and both invocations report a start.
+#[tokio::test]
+async fn virtual_child_keeps_native_replay_behavior() {
+    let (filtered, all, _guard) = capture();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&observed);
+    let result = LocalRunner::new()
+        .run(
+            move |(): (), ctx: DurableContext| {
+                let sink = Arc::clone(&sink);
+                async move {
+                    let mut flags = vec![("entry", ctx.is_replaying())];
+                    tracing::info!("marker-virtual-entry");
+                    ctx.run_in_child_context(|child| async move {
+                        child
+                            .step(|_| async { Ok(1_u32) })
+                            .name("virtual-inner")
+                            .await?;
+                        Ok::<_, BoxError>(())
+                    })
+                    .name("virtual")
+                    .virtual_context()
+                    .await?;
+                    flags.push(("after-virtual", ctx.is_replaying()));
+                    tracing::info!("marker-after-virtual");
+                    ctx.wait(Duration::from_secs(1)).name("tail").await?;
+                    sink.lock().expect("not poisoned").push(flags);
+                    Ok::<_, BoxError>(())
+                }
+            },
+            (),
+        )
+        .await
+        .expect("runner");
+
+    assert!(result.is_success(), "{result}");
+    assert_eq!(result.invocation_count(), 2, "{result}");
+    assert_eq!(
+        *observed.lock().expect("not poisoned"),
+        [vec![("entry", false), ("after-virtual", true)]]
+    );
+    let output = text(&filtered);
+    assert_eq!(output.matches("marker-virtual-entry").count(), 2);
+    assert_eq!(output.matches("marker-after-virtual").count(), 1);
+    let everything = text(&all);
+    assert_eq!(everything.matches("execution_started").count(), 2);
+    assert_eq!(everything.matches("execution_resumed").count(), 0);
+}
+
+/// A virtual child whose own wait suspends the first invocation also keeps
+/// the counter-only replay mode on the resume, without a later counter
+/// operation that would hide the descendant records.
+#[tokio::test]
+async fn virtual_child_without_tail_wait_keeps_native_replay_mode() {
+    let (_filtered, _all, _guard) = capture();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&observed);
+    let result = LocalRunner::new()
+        .run(
+            move |(): (), ctx: DurableContext| {
+                let sink = Arc::clone(&sink);
+                async move {
+                    let mut flags = vec![("entry", ctx.is_replaying())];
+                    ctx.run_in_child_context(|child| async move {
+                        child
+                            .wait(Duration::from_secs(1))
+                            .name("inner-wait")
+                            .await?;
+                        Ok::<_, BoxError>(())
+                    })
+                    .name("virtual")
+                    .virtual_context()
+                    .await?;
+                    flags.push(("after-virtual", ctx.is_replaying()));
+                    sink.lock().expect("not poisoned").push(flags);
+                    Ok::<_, BoxError>(())
+                }
+            },
+            (),
+        )
+        .await
+        .expect("runner");
+
+    assert!(result.is_success(), "{result}");
+    assert_eq!(result.invocation_count(), 2, "{result}");
+    assert_eq!(
+        *observed.lock().expect("not poisoned"),
+        [vec![("entry", false), ("after-virtual", false)]]
+    );
+}
+
 /// An explicit-ID wait sits between a checkpointed counter step and a
 /// counter step that is new on the resumed invocation. Replay mode ends
 /// when the explicit operation is claimed, and the new step runs live.

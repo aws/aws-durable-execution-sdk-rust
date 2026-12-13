@@ -630,12 +630,37 @@ impl CheckpointLog {
     /// namespace.
     ///
     /// A record is direct when its parent is `parent_wire_id` (`None` for
-    /// the root). A direct record is explicit when its wire ID is not the
-    /// hash of a counter ID of the namespace. Counter IDs are `prefix-1`,
-    /// `prefix-2`, and so on, with no gaps. So the namespace has at most as
-    /// many counter records as direct records, and the scan hashes only
-    /// that many counter IDs.
+    /// the root). A direct record is counter-derived when its logical ID is
+    /// a counter ID of the namespace or starts with a counter ID followed by
+    /// `-`. Counter-derived records belong to the namespace's counter
+    /// operations or to virtual and flat children: a virtual or flat child
+    /// writes no record at its own counter ID, and its operations report
+    /// this namespace's parent, so they are direct records here. Every
+    /// other direct record is explicit.
+    ///
+    /// The log stores wire IDs, so the scan hashes the logical IDs of the
+    /// counter paths that can produce direct records. It starts at the
+    /// namespace's counter IDs. A counter ID with no direct record may be a
+    /// virtual or flat child, so the scan continues with that child's
+    /// counter IDs. A counter ID with a direct record is a normal
+    /// operation, and its children report its own wire ID as their parent,
+    /// so the scan does not continue there. The scan stops when it has
+    /// removed every direct record, when it reaches the counter or depth
+    /// bounds, or when it has hashed `DESCENDANT_SCAN_LIMIT` candidates.
     fn explicit_record_ids(&self, prefix: &str, parent_wire_id: Option<&str>) -> HashSet<String> {
+        /// Counter positions the scan visits for one namespace.
+        const COUNTER_SCAN_LIMIT: usize = 4096;
+        /// Child counter positions the scan visits beyond the direct
+        /// records, to cover virtual children that wrote no record.
+        const CHILD_SCAN_SLACK: usize = 128;
+        /// Candidate IDs the scan hashes for one namespace.
+        const DESCENDANT_SCAN_LIMIT: usize = 50_000;
+        /// Direct records above which an unfinished scan keeps the
+        /// previous behavior instead of a partly classified set.
+        const PARTIAL_SCAN_FALLBACK: usize = 32;
+        /// Virtual or flat nesting levels the scan follows.
+        const DESCENDANT_DEPTH_LIMIT: usize = 8;
+
         let guard = self
             .records
             .read()
@@ -652,6 +677,62 @@ impl CheckpointLog {
                 break;
             }
             direct.remove(counter.mint().wire());
+        }
+        if direct.is_empty() {
+            return direct;
+        }
+
+        let before_scan = direct.clone();
+        let child_scan = direct.len().saturating_add(CHILD_SCAN_SLACK);
+        let mut budget = DESCENDANT_SCAN_LIMIT;
+        let mut pending = std::collections::VecDeque::from([(prefix.to_owned(), 0usize)]);
+        while let Some((parent, depth)) = pending.pop_front() {
+            if direct.is_empty() {
+                break;
+            }
+            if budget == 0 {
+                // A large namespace keeps the previous behavior when the
+                // scan does not finish, rather than a partly classified
+                // set. A small set can keep the records the scan proved
+                // counter-derived removed.
+                return if before_scan.len() > PARTIAL_SCAN_FALLBACK {
+                    before_scan
+                } else {
+                    direct
+                };
+            }
+            if depth >= DESCENDANT_DEPTH_LIMIT {
+                continue;
+            }
+            let counter = IdCounter::new(parent);
+            let limit = if depth == 0 {
+                COUNTER_SCAN_LIMIT
+            } else {
+                child_scan
+            };
+            for _ in 0..limit {
+                if direct.is_empty() {
+                    break;
+                }
+                if budget == 0 {
+                    return if before_scan.len() > PARTIAL_SCAN_FALLBACK {
+                        before_scan
+                    } else {
+                        direct
+                    };
+                }
+                budget -= 1;
+                let id = counter.mint();
+                if direct.remove(id.wire()) {
+                    // A counter operation writes its own record. Its
+                    // children report its wire ID as their parent, so they
+                    // are not direct records of this namespace.
+                    continue;
+                }
+                // No record at this counter ID. It may be a virtual or
+                // flat child, whose operations are direct records here.
+                pending.push_back((id.positional().to_owned(), depth + 1));
+            }
         }
         direct
     }
@@ -1467,6 +1548,43 @@ mod tests {
         assert!(engine.is_replaying_at(id2.positional()));
 
         // "2-3" next → no record → live.
+        assert!(!engine.is_replaying());
+    }
+
+    /// A virtual child writes no record at its own counter ID. Its inner
+    /// operations report the enclosing context as their parent, so they
+    /// are direct records of the root. The replay scan must exclude them,
+    /// or a handler that uses only native operations enters replay mode
+    /// where the counter-only check stays live.
+    #[test]
+    fn replay_mode_ignores_virtual_child_records() {
+        let log = Arc::new(CheckpointLog::from_records(vec![
+            (compute_wire_id("1-1"), full_record()),
+            (compute_wire_id("2"), full_record()),
+        ]));
+
+        let engine = EngineState::new_root(Arc::clone(&log));
+        assert!(!engine.is_replaying());
+
+        let id = engine.mint_id();
+        assert_eq!(id.positional(), "1");
+        assert!(engine.is_replaying());
+    }
+
+    /// An explicit-ID record is not counter-derived, so it keeps the
+    /// context in replay mode until its claim.
+    #[test]
+    fn replay_mode_tracks_explicit_records_beside_virtual_children() {
+        let log = Arc::new(CheckpointLog::from_records(vec![
+            (compute_wire_id("1-1"), full_record()),
+            (compute_wire_id("order-1"), full_record()),
+        ]));
+
+        let engine = EngineState::new_root(Arc::clone(&log));
+        assert!(engine.is_replaying());
+
+        let id = engine.claim_explicit_id("order-1");
+        assert_eq!(id.positional(), "order-1");
         assert!(!engine.is_replaying());
     }
 }
