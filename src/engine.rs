@@ -4,11 +4,10 @@
 //! This module is a private engine concern: nothing here is part of the
 //! public API surface.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::sync::Arc;
-use std::sync::RwLock;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use sha2::{Digest, Sha256};
 
@@ -626,6 +625,36 @@ impl CheckpointLog {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         !guard.by_wire_id.is_empty()
     }
+
+    /// Returns the wire IDs of the explicit-ID records directly under a
+    /// namespace.
+    ///
+    /// A record is direct when its parent is `parent_wire_id` (`None` for
+    /// the root). A direct record is explicit when its wire ID is not the
+    /// hash of a counter ID of the namespace. Counter IDs are `prefix-1`,
+    /// `prefix-2`, and so on, with no gaps. So the namespace has at most as
+    /// many counter records as direct records, and the scan hashes only
+    /// that many counter IDs.
+    fn explicit_record_ids(&self, prefix: &str, parent_wire_id: Option<&str>) -> HashSet<String> {
+        let guard = self
+            .records
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut direct: HashSet<String> = guard
+            .by_wire_id
+            .iter()
+            .filter(|(_, stored)| stored.record.parent_id.as_deref() == parent_wire_id)
+            .map(|(wire_id, _)| wire_id.clone())
+            .collect();
+        let counter = IdCounter::new(prefix.to_owned());
+        for _ in 0..direct.len() {
+            if direct.is_empty() {
+                break;
+            }
+            direct.remove(counter.mint().wire());
+        }
+        direct
+    }
 }
 
 #[cfg(test)]
@@ -654,15 +683,23 @@ pub(crate) struct EngineState {
     pub(crate) id_counter: IdCounter,
     /// The checkpoint log for replay pairing.
     pub(crate) checkpoint_log: Arc<CheckpointLog>,
+    /// Direct records this namespace had not claimed when it was created.
+    ///
+    /// An explicit-ID operation does not advance the counter, so the next
+    /// counter ID cannot show whether the execution already replayed it.
+    /// This set holds the direct records that existed when the namespace
+    /// started. Each claim removes its own record.
+    unclaimed_replay_records: Arc<Mutex<HashSet<String>>>,
+    /// The set a virtual or flat child's claims also remove from: the set
+    /// of the nearest enclosing context with its own record parent. `None`
+    /// for every other context.
+    forward_claims_to: Option<Arc<Mutex<HashSet<String>>>>,
 }
 
 impl EngineState {
     /// Creates engine state for a root context.
     pub(crate) fn new_root(checkpoint_log: Arc<CheckpointLog>) -> Self {
-        Self {
-            id_counter: IdCounter::new(String::new()),
-            checkpoint_log,
-        }
+        Self::new_with_replay_parent(String::new(), checkpoint_log, None)
     }
 
     /// Creates engine state for a child context whose prefix is the parent
@@ -671,15 +708,74 @@ impl EngineState {
         parent_positional_id: &str,
         checkpoint_log: Arc<CheckpointLog>,
     ) -> Self {
+        let parent_wire_id = compute_wire_id(parent_positional_id);
+        Self::new_with_replay_parent(
+            parent_positional_id.to_owned(),
+            checkpoint_log,
+            Some(&parent_wire_id),
+        )
+    }
+
+    /// Creates engine state for a virtual or flat child of `parent`.
+    ///
+    /// Such a child reports a parent other than its own operation. So its
+    /// records are direct records of the nearest enclosing context that
+    /// writes records under its own ID, and they cannot be told apart from
+    /// that context's other records. So the child's own replay mode uses
+    /// only its counter, and its claims remove their records from the
+    /// enclosing context's set. An explicit-ID operation directly inside
+    /// such a child therefore does not turn the child's own replay mode on.
+    pub(crate) fn new_forwarding_claims(parent_positional_id: &str, parent: &Self) -> Self {
+        let forward = parent
+            .forward_claims_to
+            .clone()
+            .unwrap_or_else(|| Arc::clone(&parent.unclaimed_replay_records));
         Self {
             id_counter: IdCounter::child(parent_positional_id),
+            checkpoint_log: Arc::clone(&parent.checkpoint_log),
+            unclaimed_replay_records: Arc::new(Mutex::new(HashSet::new())),
+            forward_claims_to: Some(forward),
+        }
+    }
+
+    /// Creates engine state whose direct records report `replay_parent_wire`
+    /// as their parent. `None` selects the root's direct records.
+    fn new_with_replay_parent(
+        parent_positional_id: String,
+        checkpoint_log: Arc<CheckpointLog>,
+        replay_parent_wire: Option<&str>,
+    ) -> Self {
+        let unclaimed =
+            checkpoint_log.explicit_record_ids(&parent_positional_id, replay_parent_wire);
+        Self {
+            id_counter: IdCounter::new(parent_positional_id),
             checkpoint_log,
+            unclaimed_replay_records: Arc::new(Mutex::new(unclaimed)),
+            forward_claims_to: None,
         }
     }
 
     /// Mints the next operation ID for this context.
     pub(crate) fn mint_id(&self) -> OperationId {
-        self.id_counter.mint()
+        let id = self.id_counter.mint();
+        self.note_claimed(id.wire());
+        id
+    }
+
+    /// Claims an explicit operation ID without advancing the counter.
+    pub(crate) fn claim_explicit_id(&self, positional_id: &str) -> OperationId {
+        let id = OperationId::new(positional_id.to_owned());
+        self.note_claimed(id.wire());
+        id
+    }
+
+    /// Removes a claimed operation's record from the replay high-water set.
+    fn note_claimed(&self, wire_id: &str) {
+        for set in std::iter::once(&self.unclaimed_replay_records).chain(&self.forward_claims_to) {
+            set.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(wire_id);
+        }
     }
 
     /// Determines whether the context is in replay mode for the given
@@ -701,15 +797,29 @@ impl EngineState {
     /// Returns whether the context is currently in replay mode (there are
     /// checkpointed records and we have not yet passed the high-water mark).
     ///
-    /// The context is replaying as long as the NEXT operation to be claimed
-    /// in this namespace has a checkpoint record of ANY status: a record,
-    /// terminal or still `Started`, proves a prior invocation already
-    /// executed the code path leading to that claim. A `Started` composite
-    /// (child context, map, or parallel parent) counts: the resumed
-    /// invocation re-enters it to replay its nested operations, so the code
-    /// before it is a re-run. The context transitions to live mode when the
-    /// next ID to be minted has no record at all.
+    /// The counter check covers operations that advance the counter: the
+    /// context replays while the NEXT operation to be claimed has a
+    /// checkpoint record of ANY status. A `Started` composite counts
+    /// because the resumed invocation re-enters it to replay its nested
+    /// operations. The context transitions to live mode when the next ID
+    /// to be minted has no record at all.
+    ///
+    /// An explicit-ID operation does not advance the counter, so its record
+    /// is absent from that check. The direct-record set covers it. The
+    /// namespace starts with the direct records that already existed, and
+    /// each claim removes its own record. Any remaining record means the
+    /// prior invocation reached an operation this invocation has not
+    /// claimed yet. Records first written by this invocation are not in
+    /// the set, so live work never turns replay mode on.
     pub(crate) fn is_replaying(&self) -> bool {
+        let has_unclaimed = !self
+            .unclaimed_replay_records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty();
+        if has_unclaimed {
+            return true;
+        }
         if !self.checkpoint_log.has_records() {
             return false;
         }

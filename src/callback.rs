@@ -1288,6 +1288,54 @@ fn wfcb_failed_error(wire: crate::error::WireError, wire_id: &str, status: &str)
     replayed_callback_error_with_kind(wire, wire_id, status, kind)
 }
 
+/// Gives a `wait_for_callback` error the outer FAIL record a direct
+/// `wait_for_callback` would write for it.
+///
+/// A payload decode failure happens after the wait-for-callback context
+/// succeeded, so it carries no record. `callback_at` returns it from the
+/// body of its outer child context, and the child derives its own FAIL
+/// record from the error. Without a record, the child would write the
+/// generic error type. So this function derives the record with
+/// [`extract_wire_error`], and replay classifies the error from it.
+pub(crate) fn wfcb_error_with_wire(err: OperationError) -> OperationError {
+    if err.wire().is_some() {
+        return err;
+    }
+    let wire = extract_wire_error(&err);
+    err.with_wire(wire)
+}
+
+/// Maps a failed child context that wraps `wait_for_callback` back to the
+/// native callback error.
+///
+/// `callback_at` runs a `wait_for_callback` inside a child context. The
+/// child boundary normally returns `ChildContext(ChildFailed)`. The outer
+/// child record carries the inner wait-for-callback failure's wire type,
+/// so rebuilding from that record gives the same callback kind, message,
+/// error data and stack trace as a direct `wait_for_callback`. The outer
+/// operation ID and status replace the child's, because the caller sees
+/// the callback operation at the explicit ID.
+pub(crate) fn wfcb_failure_from_child(err: OperationError) -> OperationError {
+    let OperationErrorKind::ChildContext(child) = err.kind() else {
+        return err;
+    };
+    if !matches!(
+        child.kind(),
+        crate::error::ChildContextErrorKind::ChildFailed
+    ) {
+        return err;
+    }
+    let Some(wire) = err.wire().cloned() else {
+        return err;
+    };
+    let wire_id = err.operation_id().unwrap_or_default().to_owned();
+    let status = err
+        .status()
+        .unwrap_or(CheckpointStatus::Failed.wire_str())
+        .to_owned();
+    wfcb_failed_error(wire, &wire_id, &status)
+}
+
 /// The error a live `wait_for_callback` returns for the body error `err`,
 /// whose outer FAIL record is `wire`.
 ///

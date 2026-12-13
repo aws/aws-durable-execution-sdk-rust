@@ -969,9 +969,9 @@ impl DurableContext {
     /// `operationId`.
     pub(crate) fn new_virtual_child(&self, child_positional_id: &str, name: Option<&str>) -> Self {
         let wire_id = crate::engine::compute_wire_id_public(child_positional_id);
-        let engine = Arc::new(EngineState::new_child(
+        let engine = Arc::new(EngineState::new_forwarding_claims(
             child_positional_id,
-            Arc::clone(&self.inner.engine.checkpoint_log),
+            &self.inner.engine,
         ));
         // The virtual namespace has its own replay high-water mark, so it
         // gets its own span, a child of the current span, as a child from
@@ -1070,12 +1070,12 @@ impl DurableContext {
 
     /// Mints the next operation ID (internal engine concern).
     ///
-    /// Also re-records THIS namespace's span `isReplay` flag: after each
-    /// claim, the namespace is replaying iff the NEXT operation to be
-    /// claimed in it has a checkpoint record. This keeps replay-aware log
-    /// filters (see `tracing_layer::ReplayFilterLayer`) in step with the
-    /// live replay status as each namespace crosses its own replay
-    /// high-water mark.
+    /// Also re-records THIS namespace's span `isReplay` flag after the
+    /// claim. The replay high-water set covers explicit-ID records, while
+    /// the counter check covers counter records. This keeps replay-aware
+    /// log filters (see `tracing_layer::ReplayFilterLayer`) in step with
+    /// the live replay status as each namespace crosses its own high-water
+    /// mark.
     pub(crate) fn mint_id(&self) -> OperationId {
         let id = self.inner.engine.mint_id();
         self.inner.replay_span.record(
@@ -1139,18 +1139,19 @@ impl DurableContext {
     /// the SHA-256 wire hash that counter IDs use, so the record of the
     /// operation is keyed by the hash of `id`.
     ///
-    /// This skips [`Self::mint_id`], and with it the two things `mint_id`
-    /// does with the counter. It does not advance the counter, so the
+    /// This skips [`Self::mint_id`], and with it the counter advance, so the
     /// counter IDs of this context's other operations do not change. It
-    /// does not re-record the namespace span's `isReplay` flag, because
-    /// that flag answers "does the next counter ID have a record", and
-    /// this call does not change the next counter ID. Replay finds the
-    /// operation by `id`: each operation reads its own record through
-    /// `checkpoint_view_validated`, which looks the record up by the
-    /// operation's ID and checks its name, type and subtype. Nothing on
-    /// that path peeks the counter. A child context, map or parallel
-    /// created under `id` has its own counter that starts at `id`, so its
-    /// replay mode peeks `{id}-1`.
+    /// still refreshes the namespace span's `isReplay` flag after recording
+    /// the claim against the replay high-water set. The set holds the
+    /// explicit records that existed when this namespace started, because
+    /// an explicit-ID operation has no counter position to represent it.
+    /// Replay finds the operation by `id`: each operation reads its own
+    /// record through `checkpoint_view_validated`, which looks the record
+    /// up by the operation's ID and checks its name, type and subtype.
+    /// Nothing on that path peeks the counter. A child context, map or
+    /// parallel created under `id` has its own counter that starts at `id`,
+    /// so its replay mode also sees the explicit records directly under
+    /// that child.
     #[cfg_attr(
         not(all(test, feature = "test-util")),
         expect(dead_code, reason = "the first caller outside tests is a later task")
@@ -1161,7 +1162,12 @@ impl DurableContext {
         id: &str,
     ) -> OperationId {
         self.check_claim(method);
-        OperationId::new(id.to_owned())
+        let id = self.inner.engine.claim_explicit_id(id);
+        self.inner.replay_span.record(
+            crate::tracing_layer::fields::IS_REPLAY,
+            self.inner.engine.is_replaying(),
+        );
+        id
     }
 
     /// Runs the context usage checks of [`Self::claim_operation_id`] and
@@ -1255,9 +1261,9 @@ impl DurableContext {
         parent_wire_id_override: &str,
         name: Option<&str>,
     ) -> Self {
-        let engine = Arc::new(EngineState::new_child(
+        let engine = Arc::new(EngineState::new_forwarding_claims(
             child_positional_id,
-            Arc::clone(&self.inner.engine.checkpoint_log),
+            &self.inner.engine,
         ));
         // A flat branch has its own namespace and replay high-water mark,
         // so it gets its own span, a child of the current span, as a child
@@ -2931,8 +2937,10 @@ impl DurableContext {
     /// be claimed was already claimed by a prior invocation, including a
     /// started-but-unfinished child context, map, or parallel parent that
     /// the resumed invocation re-enters to replay its nested operations.
-    /// User code can use this flag to suppress duplicate side effects
-    /// (e.g., logging) during replay.
+    /// An explicit-ID operation does not advance the counter, so the SDK
+    /// also tracks the explicit records that existed before this
+    /// invocation. User code can use this flag to suppress duplicate side
+    /// effects (e.g., logging) during replay.
     ///
     /// # Examples
     ///
@@ -3514,8 +3522,12 @@ impl DurableContext {
     /// The outer operation is a child context with subtype `Callback` named
     /// `name`. It takes `op_id`. Inside it, a native `wait_for_callback`
     /// named `name` takes the first counter ID of the child context, and
-    /// keeps its own inner callback and submitter step. So the history is
-    /// the two-level shape of the DAG specification.
+    /// keeps its own inner callback and submitter step. So the history has
+    /// the two-level wait-for-callback shape.
+    ///
+    /// The child context normally wraps a failed callback in
+    /// `ChildContext(ChildFailed)`. The returned future maps that wrapper
+    /// back to the native callback error, on live runs and on replay.
     #[cfg_attr(
         not(all(test, feature = "test-util")),
         expect(dead_code, reason = "the first caller outside tests is a later task")
@@ -3531,16 +3543,19 @@ impl DurableContext {
         F: Submitter,
     {
         let inner_name = name.to_owned();
-        self.run_in_child_context_at(op_id, move |child| async move {
-            let value = child
-                .wait_for_callback::<O>(submitter)
-                .name(inner_name)
-                .await?;
-            Ok(value)
-        })
-        .name(name)
-        .sub_type(crate::OperationSubType::CALLBACK)
-        .future()
+        let future = self
+            .run_in_child_context_at(op_id, move |child| async move {
+                let value = child
+                    .wait_for_callback::<O>(submitter)
+                    .name(inner_name)
+                    .await
+                    .map_err(crate::callback::wfcb_error_with_wire)?;
+                Ok(value)
+            })
+            .name(name)
+            .sub_type(crate::OperationSubType::CALLBACK)
+            .future();
+        future.map_output(|result| result.map_err(crate::callback::wfcb_failure_from_child))
     }
 
     /// Creates a map operation that applies a function to each item in a
