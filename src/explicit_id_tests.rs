@@ -1,0 +1,518 @@
+//! Tests of the explicit-ID operation path: `claim_explicit_operation_id`
+//! and the `*_at` methods of `DurableContext`.
+//!
+//! Each test runs a handler through `LocalRunner`. A trailing one-second
+//! wait that uses a counter ID suspends the first invocation, so the next
+//! invocation replays every operation before it.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use crate::builders::wait_for_condition::WaitDecision;
+use crate::engine::compute_wire_id_public as wire;
+use crate::test_util::{CallbackReply, LocalRunner, TestOperation, TestResult};
+use crate::{BoxError, Branch, DurableContext, OperationKind};
+
+/// A logical ID that no counter produces.
+const ID: &str = "dag-1-DAG_NODE_T_a";
+
+fn runs() -> Arc<AtomicUsize> {
+    Arc::new(AtomicUsize::new(0))
+}
+
+fn explicit(ctx: &DurableContext, method: &'static str, id: &str) -> crate::engine::OperationId {
+    ctx.claim_explicit_operation_id(method, id)
+}
+
+/// The operation recorded at the logical ID `id`.
+fn at<'a, O>(result: &'a TestResult<O>, id: &str) -> &'a TestOperation {
+    let wire_id = wire(id);
+    let found = result.operations().iter().find(|op| op.id() == wire_id);
+    assert!(found.is_some(), "no operation at {id}: {result}");
+    found.expect("checked above")
+}
+
+/// A step is recorded at the hash of the supplied ID, and the replay
+/// returns the record without running the body.
+#[tokio::test]
+async fn step_runs_under_explicit_id_and_replays() {
+    let body_runs = runs();
+    let counted = Arc::clone(&body_runs);
+    let result = LocalRunner::new()
+        .run(
+            move |(): (), ctx: DurableContext| {
+                let counted = Arc::clone(&counted);
+                async move {
+                    let id = explicit(&ctx, "step", ID);
+                    let value = ctx
+                        .step_at(id, move |_| {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                            async { Ok(7_u32) }
+                        })
+                        .name("a")
+                        .await?;
+                    ctx.wait(Duration::from_secs(1)).name("tail").await?;
+                    Ok::<_, BoxError>(value)
+                }
+            },
+            (),
+        )
+        .await
+        .expect("runner");
+    assert!(result.is_success(), "{result}");
+    assert_eq!(result.output(), Some(&7));
+    assert!(result.invocation_count() >= 2, "{result}");
+    assert_eq!(body_runs.load(Ordering::SeqCst), 1, "the body runs once");
+    let op = at(&result, ID);
+    assert_eq!(op.kind(), OperationKind::Step);
+    assert_eq!(op.name(), Some("a"));
+    assert_eq!(op.parent_id(), None);
+    // The tail wait is the first counter operation: the explicit call did
+    // not advance the counter.
+    assert_eq!(at(&result, "1").name(), Some("tail"));
+}
+
+/// The wait suspends the first invocation, and the replay finds it at the
+/// supplied ID.
+#[tokio::test]
+async fn wait_runs_under_explicit_id_and_replays() {
+    let after = runs();
+    let counted = Arc::clone(&after);
+    let result = LocalRunner::new()
+        .run(
+            move |(): (), ctx: DurableContext| {
+                let counted = Arc::clone(&counted);
+                async move {
+                    let id = explicit(&ctx, "wait", ID);
+                    ctx.wait_at(id, Duration::from_secs(1)).name("a").await?;
+                    ctx.step(move |_| {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        async { Ok(()) }
+                    })
+                    .name("after")
+                    .await?;
+                    Ok::<_, BoxError>(())
+                }
+            },
+            (),
+        )
+        .await
+        .expect("runner");
+    assert!(result.is_success(), "{result}");
+    assert_eq!(result.invocation_count(), 2, "{result}");
+    assert_eq!(after.load(Ordering::SeqCst), 1);
+    assert_eq!(at(&result, ID).kind(), OperationKind::Wait);
+    assert_eq!(at(&result, "1").name(), Some("after"));
+}
+
+/// An invoke under an explicit ID calls its target once.
+#[tokio::test]
+async fn invoke_runs_under_explicit_id_and_replays() {
+    let target_runs = runs();
+    let counted = Arc::clone(&target_runs);
+    let result = LocalRunner::new()
+        .register_function("target", move |n: u32| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async move { Ok::<_, BoxError>(n + 1) }
+        })
+        .run(
+            |(): (), ctx: DurableContext| async move {
+                let id = explicit(&ctx, "invoke", ID);
+                let value = ctx
+                    .invoke_at::<u32, _>(id, "target".to_owned(), 1_u32)
+                    .name("a")
+                    .await?;
+                ctx.wait(Duration::from_secs(1)).name("tail").await?;
+                Ok::<_, BoxError>(value)
+            },
+            (),
+        )
+        .await
+        .expect("runner");
+    assert!(result.is_success(), "{result}");
+    assert_eq!(result.output(), Some(&2));
+    assert_eq!(target_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(at(&result, ID).kind(), OperationKind::ChainedInvoke);
+    assert_eq!(at(&result, "1").name(), Some("tail"));
+}
+
+/// The check runs until the condition holds, and a replay does not run it
+/// again.
+#[tokio::test]
+async fn wait_for_condition_runs_under_explicit_id_and_replays() {
+    let checks = runs();
+    let counted = Arc::clone(&checks);
+    let result = LocalRunner::new()
+        .run(
+            move |(): (), ctx: DurableContext| {
+                let counted = Arc::clone(&counted);
+                async move {
+                    let id = explicit(&ctx, "wait_for_condition", ID);
+                    let value = ctx
+                        .wait_for_condition_at(
+                            id,
+                            move |_step, state: u32| {
+                                counted.fetch_add(1, Ordering::SeqCst);
+                                async move { Ok(state + 1) }
+                            },
+                            0_u32,
+                        )
+                        .wait_strategy_fn(|state: u32, _attempt| {
+                            if state >= 2 {
+                                WaitDecision::complete()
+                            } else {
+                                WaitDecision::continue_with(Duration::from_secs(1))
+                            }
+                        })
+                        .name("a")
+                        .await?;
+                    ctx.wait(Duration::from_secs(1)).name("tail").await?;
+                    Ok::<_, BoxError>(value)
+                }
+            },
+            (),
+        )
+        .await
+        .expect("runner");
+    assert!(result.is_success(), "{result}");
+    assert_eq!(result.output(), Some(&2));
+    assert_eq!(checks.load(Ordering::SeqCst), 2, "no check on replay");
+    assert_eq!(at(&result, ID).kind(), OperationKind::Step);
+    assert_eq!(at(&result, "1").name(), Some("tail"));
+}
+
+/// A child context under an explicit ID. The child's own operations have
+/// IDs under the supplied ID.
+#[tokio::test]
+async fn child_runs_under_explicit_id_and_replays() {
+    let body_runs = runs();
+    let counted = Arc::clone(&body_runs);
+    let result = LocalRunner::new()
+        .run(
+            move |(): (), ctx: DurableContext| {
+                let counted = Arc::clone(&counted);
+                async move {
+                    let id = explicit(&ctx, "run_in_child_context", ID);
+                    let value = ctx
+                        .run_in_child_context_at(id, move |child| async move {
+                            let v = child
+                                .step(move |_| {
+                                    counted.fetch_add(1, Ordering::SeqCst);
+                                    async { Ok(5_u32) }
+                                })
+                                .name("inner")
+                                .await?;
+                            Ok(v)
+                        })
+                        .name("a")
+                        .await?;
+                    ctx.wait(Duration::from_secs(1)).name("tail").await?;
+                    Ok::<_, BoxError>(value)
+                }
+            },
+            (),
+        )
+        .await
+        .expect("runner");
+    assert!(result.is_success(), "{result}");
+    assert_eq!(result.output(), Some(&5));
+    assert_eq!(body_runs.load(Ordering::SeqCst), 1, "the body runs once");
+    let child = at(&result, ID);
+    assert_eq!(child.kind(), OperationKind::Context);
+    assert_eq!(child.sub_type(), Some("RunInChildContext"));
+    let inner = at(&result, &format!("{ID}-1"));
+    assert_eq!(inner.parent_id(), Some(child.id()));
+    assert_eq!(at(&result, "1").name(), Some("tail"));
+}
+
+/// The map container has the supplied ID, and each item has the ID a
+/// native map gives its item.
+#[tokio::test]
+async fn map_container_takes_explicit_id_and_items_keep_counter_ids() {
+    let item_runs = runs();
+    let counted = Arc::clone(&item_runs);
+    let result = LocalRunner::new()
+        .run(
+            move |(): (), ctx: DurableContext| {
+                let counted = Arc::clone(&counted);
+                async move {
+                    let id = explicit(&ctx, "map", ID);
+                    let values = ctx
+                        .map_at(id, vec![10_u32, 20], move |_c, n, _i| {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                            async move { Ok(n + 1) }
+                        })
+                        .name("a")
+                        .await?;
+                    ctx.wait(Duration::from_secs(1)).name("tail").await?;
+                    Ok::<_, BoxError>(values)
+                }
+            },
+            (),
+        )
+        .await
+        .expect("runner");
+    assert!(result.is_success(), "{result}");
+    assert_eq!(result.output(), Some(&vec![11, 21]));
+    assert_eq!(item_runs.load(Ordering::SeqCst), 2, "items run once");
+    let container = at(&result, ID);
+    assert_eq!(container.sub_type(), Some("Map"));
+    for n in 1..=2 {
+        let item = at(&result, &format!("{ID}-{n}"));
+        assert_eq!(item.parent_id(), Some(container.id()));
+    }
+    assert_eq!(at(&result, "1").name(), Some("tail"));
+}
+
+/// The parallel container has the supplied ID, and each branch has the ID
+/// a native parallel gives its branch.
+#[tokio::test]
+async fn parallel_container_takes_explicit_id_and_branches_keep_counter_ids() {
+    let branch_runs = runs();
+    let counted = Arc::clone(&branch_runs);
+    let result = LocalRunner::new()
+        .run(
+            move |(): (), ctx: DurableContext| {
+                let counted = Arc::clone(&counted);
+                async move {
+                    let id = explicit(&ctx, "parallel", ID);
+                    let (c0, c1) = (Arc::clone(&counted), counted);
+                    let values = ctx
+                        .parallel_at(
+                            id,
+                            vec![
+                                Branch::new("b0", move |_c| async move {
+                                    c0.fetch_add(1, Ordering::SeqCst);
+                                    Ok(1_u32)
+                                }),
+                                Branch::new("b1", move |_c| async move {
+                                    c1.fetch_add(1, Ordering::SeqCst);
+                                    Ok(2_u32)
+                                }),
+                            ],
+                        )
+                        .name("a")
+                        .await?;
+                    ctx.wait(Duration::from_secs(1)).name("tail").await?;
+                    Ok::<_, BoxError>(values)
+                }
+            },
+            (),
+        )
+        .await
+        .expect("runner");
+    assert!(result.is_success(), "{result}");
+    assert_eq!(result.output(), Some(&vec![1, 2]));
+    assert_eq!(branch_runs.load(Ordering::SeqCst), 2, "branches run once");
+    let container = at(&result, ID);
+    assert_eq!(container.sub_type(), Some("Parallel"));
+    for (n, name) in [(1, "b0"), (2, "b1")] {
+        let branch = at(&result, &format!("{ID}-{n}"));
+        assert_eq!(branch.name(), Some(name));
+        assert_eq!(branch.parent_id(), Some(container.id()));
+    }
+    assert_eq!(at(&result, "1").name(), Some("tail"));
+}
+
+/// A create-callback under an explicit ID.
+#[tokio::test]
+async fn create_callback_runs_under_explicit_id() {
+    let result = LocalRunner::new()
+        .callback(CallbackReply::success(&"ok").expect("encodes"))
+        .run(
+            |(): (), ctx: DurableContext| async move {
+                let id = explicit(&ctx, "create_callback", ID);
+                let cb = ctx.create_callback_at::<String>(id).name("a").await?;
+                let value = cb.result().await?;
+                ctx.wait(Duration::from_secs(1)).name("tail").await?;
+                Ok::<_, BoxError>(value)
+            },
+            (),
+        )
+        .await
+        .expect("runner");
+    assert!(result.is_success(), "{result}");
+    assert_eq!(result.output().map(String::as_str), Some("ok"));
+    assert_eq!(at(&result, ID).kind(), OperationKind::Callback);
+    assert_eq!(at(&result, "1").name(), Some("tail"));
+}
+
+/// The outer container has the supplied ID, and the inner operations have
+/// the shape of the DAG specification, section 7.3.
+#[tokio::test]
+async fn callback_outer_container_takes_explicit_id_with_native_inner_shape() {
+    let submitter_runs = runs();
+    let counted = Arc::clone(&submitter_runs);
+    let result = LocalRunner::new()
+        .callback(CallbackReply::success(&"approved").expect("encodes"))
+        .run(
+            move |(): (), ctx: DurableContext| {
+                let counted = Arc::clone(&counted);
+                async move {
+                    let id = explicit(&ctx, "callback", ID);
+                    let value = ctx
+                        .callback_at::<String, _>(id, "a", move |_step, _cb_id| {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                            async { Ok(()) }
+                        })
+                        .await?;
+                    ctx.wait(Duration::from_secs(1)).name("tail").await?;
+                    Ok::<_, BoxError>(value)
+                }
+            },
+            (),
+        )
+        .await
+        .expect("runner");
+    assert!(result.is_success(), "{result}");
+    assert_eq!(result.output().map(String::as_str), Some("approved"));
+    assert_eq!(submitter_runs.load(Ordering::SeqCst), 1, "no rerun");
+
+    let outer = at(&result, ID);
+    assert_eq!(outer.kind(), OperationKind::Context);
+    assert_eq!(outer.sub_type(), Some("Callback"));
+    assert_eq!(outer.name(), Some("a"));
+    assert_eq!(outer.parent_id(), None);
+
+    let inner = at(&result, &format!("{ID}-1"));
+    assert_eq!(inner.kind(), OperationKind::Context);
+    assert_eq!(inner.sub_type(), Some("WaitForCallback"));
+    assert_eq!(inner.name(), Some("a"));
+    assert_eq!(inner.parent_id(), Some(outer.id()));
+
+    let callback = at(&result, &format!("{ID}-1-1"));
+    assert_eq!(callback.kind(), OperationKind::Callback);
+    assert_eq!(callback.name(), None, "the inner callback has no name");
+    assert_eq!(callback.parent_id(), Some(inner.id()));
+
+    let submitter = at(&result, &format!("{ID}-1-2"));
+    assert_eq!(submitter.kind(), OperationKind::Step);
+    assert_eq!(submitter.parent_id(), Some(inner.id()));
+    assert_eq!(at(&result, "1").name(), Some("tail"));
+}
+
+/// Operations that follow an explicit-ID operation get the counter IDs
+/// they get without it, whatever the explicit operation is.
+#[tokio::test]
+async fn explicit_ids_do_not_advance_the_counter() {
+    let result = LocalRunner::new()
+        .run(
+            |(): (), ctx: DurableContext| async move {
+                ctx.step(|_| async { Ok(()) }).name("s1").await?;
+                let id = explicit(&ctx, "step", "x-1");
+                ctx.step_at(id, |_| async { Ok(()) }).name("x1").await?;
+                let id = explicit(&ctx, "map", "x-2");
+                ctx.map_at(id, vec![1_u32], |_c, _n, _i| async { Ok(()) })
+                    .name("x2")
+                    .await?;
+                ctx.step(|_| async { Ok(()) }).name("s2").await?;
+                ctx.wait(Duration::from_secs(1)).name("tail").await?;
+                Ok::<_, BoxError>(())
+            },
+            (),
+        )
+        .await
+        .expect("runner");
+    assert!(result.is_success(), "{result}");
+    assert_eq!(at(&result, "1").name(), Some("s1"));
+    assert_eq!(at(&result, "2").name(), Some("s2"));
+    assert_eq!(at(&result, "3").name(), Some("tail"));
+}
+
+/// Two explicit-ID steps finish in reverse order on the first run. The
+/// handler awaits them in the other order on the replay. Both runs return
+/// the same results.
+#[tokio::test]
+async fn reverse_completion_order_returns_the_same_results() {
+    let invocation = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&invocation);
+    let result = LocalRunner::new()
+        .run(
+            move |(): (), ctx: DurableContext| {
+                let first_run = seen.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    let slow_id = explicit(&ctx, "step", "x-slow");
+                    let fast_id = explicit(&ctx, "step", "x-fast");
+                    let slow = ctx
+                        .step_at(slow_id, |_| async {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            Ok("slow".to_owned())
+                        })
+                        .name("slow")
+                        .spawn();
+                    let fast = ctx
+                        .step_at(fast_id, |_| async { Ok("fast".to_owned()) })
+                        .name("fast")
+                        .spawn();
+                    let (slow, fast) = if first_run {
+                        let fast = fast.await?;
+                        (slow.await?, fast)
+                    } else {
+                        let slow = slow.await?;
+                        (slow, fast.await?)
+                    };
+                    ctx.wait(Duration::from_secs(1)).name("tail").await?;
+                    Ok::<_, BoxError>((slow, fast))
+                }
+            },
+            (),
+        )
+        .await
+        .expect("runner");
+    assert!(result.is_success(), "{result}");
+    assert!(result.invocation_count() >= 2, "{result}");
+    assert_eq!(
+        result.output(),
+        Some(&("slow".to_owned(), "fast".to_owned()))
+    );
+    assert_eq!(at(&result, "x-slow").result(), Some("\"slow\""));
+    assert_eq!(at(&result, "x-fast").result(), Some("\"fast\""));
+}
+
+/// A replay that claims a different name for an explicit ID fails as
+/// non-deterministic: the identity check applies to explicit IDs.
+#[tokio::test]
+async fn replay_identity_checks_apply_to_explicit_ids() {
+    let invocation = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&invocation);
+    let result = LocalRunner::new()
+        .run(
+            move |(): (), ctx: DurableContext| {
+                let first_run = seen.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    let id = explicit(&ctx, "step", ID);
+                    let name = if first_run { "a" } else { "renamed" };
+                    ctx.step_at(id, |_| async { Ok(()) }).name(name).await?;
+                    ctx.wait(Duration::from_secs(1)).name("tail").await?;
+                    Ok::<_, BoxError>(())
+                }
+            },
+            (),
+        )
+        .await
+        .expect("runner");
+    assert!(result.is_failure(), "{result}");
+    assert_eq!(result.error_type(), Some("NonDeterministicExecutionError"));
+}
+
+/// The explicit claim runs the context usage checks of a counter claim,
+/// and the counter stays where it was.
+#[test]
+fn explicit_claim_checks_ownership_and_leaves_the_counter() {
+    let ctx = DurableContext::test_context();
+    let id = ctx.claim_explicit_operation_id("step", "x-1");
+    assert_eq!(id.positional(), "x-1");
+    assert_eq!(id.wire(), wire("x-1"));
+    assert!(ctx.coordinator().fatal_error().is_none());
+    assert_eq!(ctx.mint_id().positional(), "1", "the counter did not move");
+
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| ctx.claim_explicit_operation_id("step", "x-2"))
+            .join()
+            .expect("the claim does not panic")
+    });
+    let fatal = ctx.coordinator().fatal_error().expect("fatal recorded");
+    assert_eq!(fatal.error_type, "Error");
+}
