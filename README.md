@@ -1,5 +1,7 @@
 # AWS Durable Execution SDK for Rust
 
+[![Scorecard supply-chain security](https://api.securityscorecards.dev/projects/github.com/aws/aws-durable-execution-sdk-rust/badge)](https://securityscorecards.dev/viewer/?uri=github.com/aws/aws-durable-execution-sdk-rust)
+
 A durable function is a Lambda function whose progress the service
 checkpoints as it runs. Each invocation ends when the handler suspends on a
 timer, an external signal, or the function timeout. The service then invokes
