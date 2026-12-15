@@ -63,6 +63,9 @@ pub(crate) struct ChildExecution<O, F, S> {
     /// Whether the child namespace starts replay at body entry from the
     /// container's own record.
     pub(crate) replay_from_own_record: bool,
+    /// Whether a live body error that is an `OperationError` is returned
+    /// directly instead of wrapped in a `ChildContextError`.
+    pub(crate) passthrough_live_error: bool,
     pub(crate) _marker: std::marker::PhantomData<fn() -> O>,
 }
 
@@ -209,6 +212,7 @@ where
             user_function,
             summary,
             replay_from_own_record,
+            passthrough_live_error,
             _marker,
         } = self;
         let core = ChildCore {
@@ -219,6 +223,7 @@ where
             serdes,
             summary,
             replay_from_own_record,
+            passthrough_live_error,
             _marker: std::marker::PhantomData,
         };
         (core, closure, user_function)
@@ -318,6 +323,9 @@ struct ChildCore<O, S> {
     /// Whether the child namespace starts replay at body entry from the
     /// container's own record.
     replay_from_own_record: bool,
+    /// Whether a live body error that is an `OperationError` is returned
+    /// directly instead of wrapped in a `ChildContextError`.
+    passthrough_live_error: bool,
     _marker: std::marker::PhantomData<fn() -> O>,
 }
 
@@ -370,6 +378,9 @@ struct ChildAfter<O, S> {
     sub_type: crate::OperationSubType,
     serdes: S,
     summary: Option<ChildSummary<O>>,
+    /// Whether a live body error that is an `OperationError` is returned
+    /// directly instead of wrapped in a `ChildContextError`.
+    passthrough_live_error: bool,
     _marker: std::marker::PhantomData<fn() -> O>,
 }
 
@@ -503,6 +514,7 @@ where
         }
 
         // 4. Create child context with chained prefix.
+        let passthrough_live_error = self.passthrough_live_error;
         let Self {
             ctx,
             name,
@@ -543,6 +555,7 @@ where
                 sub_type,
                 serdes,
                 summary,
+                passthrough_live_error,
                 _marker: std::marker::PhantomData,
             },
         })
@@ -634,6 +647,7 @@ where
             sub_type,
             serdes,
             summary,
+            passthrough_live_error,
             ..
         } = self;
         let sub_type = sub_type.as_str();
@@ -647,12 +661,18 @@ where
                         .await?;
                 deserialize_value(&ctx, name.as_deref(), serialized, &serdes, serdes_ctx).await
             }
-            (ChildRunMode::Reconstruct, Err((child_err, _))) => Err(OperationError::from_kind(
-                OperationErrorKind::ChildContext(ChildContextError::new(
-                    ChildContextErrorKind::ChildFailed,
-                    Some(child_err.into_source()),
-                )),
-            )),
+            (ChildRunMode::Reconstruct, Err((child_err, _))) => {
+                if passthrough_live_error {
+                    Err(passthrough_live_operation_error(child_err, &wire_id, None))
+                } else {
+                    Err(OperationError::from_kind(OperationErrorKind::ChildContext(
+                        ChildContextError::new(
+                            ChildContextErrorKind::ChildFailed,
+                            Some(child_err.into_source()),
+                        ),
+                    )))
+                }
+            }
             (ChildRunMode::Live, Ok(value)) => {
                 // Success: serialize and checkpoint.
                 //
@@ -757,6 +777,7 @@ where
                     &wire_id,
                     child_err,
                     wire,
+                    passthrough_live_error,
                 )
                 .await)
             }
@@ -870,9 +891,10 @@ fn build_succeed_update(
 }
 
 /// Checkpoints a live child failure and returns the graded
-/// `ChildContextError`. When the `FAIL` write fails, the failure is
-/// recorded where its response arrives, and this never returns (see
-/// [`DurableContext::checkpoint_failure_unrecoverable`]).
+/// `ChildContextError`, or the original `OperationError` when
+/// `passthrough_live_error` is set. When the `FAIL` write fails, the
+/// failure is recorded where its response arrives, and this never returns
+/// (see [`DurableContext::checkpoint_failure_unrecoverable`]).
 async fn checkpoint_live_failure(
     ctx: &DurableContext,
     name: Option<&str>,
@@ -880,6 +902,7 @@ async fn checkpoint_live_failure(
     wire_id: &str,
     child_err: ChildFnError,
     wire: Option<crate::error::WireError>,
+    passthrough_live_error: bool,
 ) -> OperationError {
     // Derive the wire failure from the error the body returned: the type
     // is the body error's recorded type, the message is its recorded
@@ -896,12 +919,42 @@ async fn checkpoint_live_failure(
     }
     child_failed(ctx, wire_id, sub_type, name, &wire);
 
+    if passthrough_live_error {
+        return passthrough_live_operation_error(child_err, wire_id, Some(wire));
+    }
     OperationError::from_kind(OperationErrorKind::ChildContext(ChildContextError::new(
         ChildContextErrorKind::ChildFailed,
         Some(child_err.into_source()),
     )))
     .with_operation(wire_id, CheckpointStatus::Failed.wire_str())
     .with_wire(wire)
+}
+
+/// Returns the operation error a child body returned, when
+/// `passthrough_live_error` is set.
+///
+/// `wire` is the record the child just wrote on a live run, or `None`
+/// during a `ReplayChildren` reconstruction. The record keeps the failure
+/// replayable. The caller receives the original error and its source
+/// chain. A body error that is not an `OperationError` stays wrapped as
+/// `ChildFailed`.
+pub(crate) fn passthrough_live_operation_error(
+    child_err: ChildFnError,
+    wire_id: &str,
+    wire: Option<crate::error::WireError>,
+) -> OperationError {
+    let source = child_err.into_source();
+    let error = match source.downcast::<OperationError>() {
+        Ok(operation) => *operation,
+        Err(source) => OperationError::from_kind(OperationErrorKind::ChildContext(
+            ChildContextError::new(ChildContextErrorKind::ChildFailed, Some(source)),
+        )),
+    };
+    let error = error.with_operation(wire_id, CheckpointStatus::Failed.wire_str());
+    match wire {
+        Some(wire) => error.with_wire(wire),
+        None => error,
+    }
 }
 
 /// Builds a child-context `FAIL` update carrying `wire` as its error.
@@ -2755,5 +2808,32 @@ mod tests {
             .collect();
         assert_eq!(actions, [OperationAction::Start, OperationAction::Succeed]);
         assert!(updates.iter().all(|u| u.name() != Some("v")), "{updates:?}");
+    }
+
+    /// A live body error that is an `OperationError` crosses the child
+    /// boundary as that error, with its source chain and the outer
+    /// operation context.
+    #[test]
+    fn passthrough_live_error_keeps_operation_error_and_source() {
+        let inner = OperationError::from_kind(OperationErrorKind::Callback(
+            crate::error::CallbackError::new(
+                crate::error::CallbackErrorKind::Internal,
+                Some("root cause".into()),
+            ),
+        ));
+        let boxed: crate::BoxError = Box::new(inner);
+        let child_err = ChildFnError::from(boxed);
+        let err = passthrough_live_operation_error(child_err, "outer", None);
+        assert_eq!(err.operation_id(), Some("outer"));
+        assert_eq!(err.status(), Some("FAILED"));
+        let OperationErrorKind::Callback(callback) = err.kind() else {
+            unreachable!("expected a callback error, got {err:?}");
+        };
+        assert!(matches!(
+            callback.kind(),
+            crate::error::CallbackErrorKind::Internal
+        ));
+        let source = std::error::Error::source(callback).expect("the original source");
+        assert_eq!(source.to_string(), "root cause");
     }
 }

@@ -7,6 +7,7 @@
 //! A few tests use `test_context` directly, or suspend on the operation
 //! under test instead of a trailing wait.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -807,6 +808,384 @@ async fn callback_submitter_failure_matches_native_error() {
 #[tokio::test]
 async fn callback_deserialization_failure_matches_native_error() {
     assert_native_callback_error(|| CallbackReply::success(&123_u32).expect("encodes"), false)
+        .await;
+}
+
+// Callback configuration and live sources
+
+/// The timeout and heartbeat a callback operation's `START` event records.
+fn callback_options(op: &TestOperation) -> (Option<i32>, Option<i32>) {
+    op.events()
+        .iter()
+        .find_map(aws_sdk_lambda::types::Event::callback_started_details)
+        .map_or((None, None), |details| {
+            (details.timeout(), details.heartbeat_timeout())
+        })
+}
+
+/// Runs a callback with a timeout and heartbeat through `which` (0: native
+/// `wait_for_callback`, 1: `callback_at`) and returns the recorded options.
+async fn configured_callback_options(which: u8) -> (Option<i32>, Option<i32>) {
+    let result = LocalRunner::new()
+        .callback(CallbackReply::success(&"ok").expect("encodes"))
+        .run(
+            move |(): (), ctx: DurableContext| async move {
+                let timeout = Duration::from_secs(4);
+                let heartbeat = Duration::from_secs(2);
+                let value = if which == 0 {
+                    ctx.wait_for_callback::<String>(|_step, _id| async { Ok(()) })
+                        .name("cb")
+                        .timeout(timeout)
+                        .heartbeat_timeout(heartbeat)
+                        .await?
+                } else {
+                    let id = explicit(&ctx, "callback", ID);
+                    ctx.callback_at::<String, _>(id, "cb", |_step, _id| async { Ok(()) })
+                        .name("cb")
+                        .timeout(timeout)
+                        .heartbeat_timeout(heartbeat)
+                        .await?
+                };
+                assert_eq!(value, "ok");
+                ctx.wait(Duration::from_secs(1)).name("tail").await?;
+                Ok::<_, BoxError>(())
+            },
+            (),
+        )
+        .await
+        .expect("runner");
+    assert!(result.is_success(), "{result}");
+    if which == 0 {
+        callback_options(at(&result, "1-1"))
+    } else {
+        callback_options(at(&result, &format!("{ID}-1-1")))
+    }
+}
+
+/// `callback_at` records the timeout and heartbeat the native builder
+/// records.
+#[tokio::test]
+async fn callback_at_matches_native_timeout_and_heartbeat() {
+    let native = configured_callback_options(0).await;
+    let explicit = configured_callback_options(1).await;
+    assert_eq!(native, (Some(4), Some(2)));
+    assert_eq!(explicit, native);
+}
+
+/// Runs a submitter that fails once through `which` and returns its number
+/// of runs and the submitter step's recorded retry count. `configured`
+/// chooses `submitter_retry_config` over the closure setter.
+async fn submitter_retry_runs(which: u8, configured: bool) -> (usize, u32) {
+    let runs = runs();
+    let counted = Arc::clone(&runs);
+    let result = LocalRunner::new()
+        .callback(CallbackReply::success(&"ok").expect("encodes"))
+        .run(
+            move |(): (), ctx: DurableContext| {
+                let counted = Arc::clone(&counted);
+                async move {
+                    let submit = move |_step: crate::StepContext, _id: String| {
+                        let counted = Arc::clone(&counted);
+                        async move {
+                            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                                Err::<(), BoxError>("again".into())
+                            } else {
+                                Ok(())
+                            }
+                        }
+                    };
+                    let retry = |_err: &crate::StepError, attempt: u32| {
+                        if attempt >= 2 {
+                            crate::RetryDecision::Stop
+                        } else {
+                            crate::RetryDecision::retry(Duration::from_secs(1))
+                        }
+                    };
+                    let config = crate::builders::RetryStrategyConfig::builder()
+                        .max_attempts(2)
+                        .initial_delay(Duration::from_secs(1))
+                        .build();
+                    if which == 0 {
+                        let builder = ctx.wait_for_callback::<String>(submit).name("cb");
+                        if configured {
+                            builder.submitter_retry_config(config).await?;
+                        } else {
+                            builder.submitter_retry(retry).await?;
+                        }
+                    } else {
+                        let id = explicit(&ctx, "callback", ID);
+                        let builder = ctx.callback_at::<String, _>(id, "cb", submit);
+                        if configured {
+                            builder.submitter_retry_config(config).await?;
+                        } else {
+                            builder.submitter_retry(retry).await?;
+                        }
+                    }
+                    ctx.wait(Duration::from_secs(1)).name("tail").await?;
+                    Ok::<_, BoxError>(())
+                }
+            },
+            (),
+        )
+        .await
+        .expect("runner");
+    assert!(result.is_success(), "{result}");
+    let submitter_id = if which == 0 {
+        "1-2".to_owned()
+    } else {
+        format!("{ID}-1-2")
+    };
+    let submitter = at(&result, &submitter_id);
+    let attempt = match submitter.details() {
+        crate::test_util::TestOperationDetails::Step(details) => details.attempt(),
+        other => unreachable!("expected step details, got {other:?}"),
+    };
+    (runs.load(Ordering::SeqCst), attempt)
+}
+
+/// `callback_at` runs the submitter retry policy of the native builder.
+#[tokio::test]
+async fn callback_at_matches_native_submitter_retry() {
+    for configured in [false, true] {
+        let native = submitter_retry_runs(0, configured).await;
+        let explicit = submitter_retry_runs(1, configured).await;
+        assert_eq!(native, (2, 1), "configured {configured}");
+        assert_eq!(explicit, native, "configured {configured}");
+    }
+}
+
+/// A callback result type with no serde derives.
+struct Token(String);
+
+/// A result serdes that counts its deserialize calls.
+struct TokenSerdes {
+    calls: Arc<AtomicUsize>,
+}
+
+impl crate::Serdes<Token> for TokenSerdes {
+    fn serialize(
+        &self,
+        value: Token,
+        _context: crate::serdes::SerdesContext,
+    ) -> impl Future<Output = Result<String, BoxError>> + Send {
+        std::future::ready(Ok(value.0))
+    }
+
+    fn deserialize(
+        &self,
+        wire: String,
+        _context: crate::serdes::SerdesContext,
+    ) -> impl Future<Output = Result<Token, BoxError>> + Send {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(Ok(Token(wire)))
+    }
+}
+
+/// Runs a raw callback payload through `which` with a custom result serdes
+/// that needs no serde derives. Returns the output, the deserialize calls
+/// per invocation, and the outer container's recorded payload.
+async fn custom_serdes_runs(which: u8) -> (String, Vec<usize>, Option<String>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let per_invocation = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&per_invocation);
+    let result = LocalRunner::new()
+        .callback(CallbackReply::raw("token-1"))
+        .run(
+            move |(): (), ctx: DurableContext| {
+                let calls = Arc::clone(&calls);
+                let per_invocation = Arc::clone(&sink);
+                async move {
+                    calls.store(0, Ordering::SeqCst);
+                    let serdes = TokenSerdes {
+                        calls: Arc::clone(&calls),
+                    };
+                    let token = if which == 0 {
+                        ctx.wait_for_callback::<Token>(|_step, _id| async { Ok(()) })
+                            .name("cb")
+                            .serdes(serdes)
+                            .await?
+                    } else {
+                        let id = explicit(&ctx, "callback", ID);
+                        ctx.callback_at::<Token, _>(id, "cb", |_step, _id| async { Ok(()) })
+                            .serdes(serdes)
+                            .await?
+                    };
+                    per_invocation
+                        .lock()
+                        .expect("not poisoned")
+                        .push(calls.load(Ordering::SeqCst));
+                    ctx.wait(Duration::from_secs(1)).name("tail").await?;
+                    Ok::<_, BoxError>(token.0)
+                }
+            },
+            (),
+        )
+        .await
+        .expect("runner");
+    assert!(result.is_success(), "{result}");
+    let outer_id = if which == 0 { "1" } else { ID };
+    let raw = at(&result, outer_id).result().map(str::to_owned);
+    let calls = per_invocation.lock().expect("not poisoned").clone();
+    (result.output().cloned().unwrap_or_default(), calls, raw)
+}
+
+/// `callback_at` supports a result type without serde derives, applies the
+/// custom serdes once per invocation, and keeps the raw payload in the
+/// outer container.
+#[tokio::test]
+async fn callback_at_matches_native_custom_serdes_and_raw_payload() {
+    let (native_out, native_calls, native_raw) = custom_serdes_runs(0).await;
+    let (explicit_out, explicit_calls, explicit_raw) = custom_serdes_runs(1).await;
+    assert_eq!(native_out, "token-1");
+    assert_eq!(explicit_out, native_out);
+    assert!(native_calls.len() >= 2, "{native_calls:?}");
+    assert!(
+        native_calls.iter().all(|&calls| calls == 1),
+        "{native_calls:?}"
+    );
+    assert_eq!(explicit_calls, native_calls);
+    assert_eq!(native_raw.as_deref(), Some("token-1"));
+    assert_eq!(explicit_raw, native_raw);
+}
+
+/// `.future()` and `.spawn()` start the explicit-ID callback shape, and
+/// replay returns their recorded values.
+#[tokio::test]
+async fn callback_at_future_and_spawn_replay() {
+    let result = LocalRunner::new()
+        .callback(CallbackReply::success(&"first").expect("encodes"))
+        .callback(CallbackReply::success(&"second").expect("encodes"))
+        .run(
+            |(): (), ctx: DurableContext| async move {
+                let future_id = explicit(&ctx, "callback", "order-future");
+                let first = ctx
+                    .callback_at::<String, _>(future_id, "future", |_step, _id| async { Ok(()) })
+                    .future()
+                    .await?;
+                let spawn_id = explicit(&ctx, "callback", "order-spawn");
+                let second = ctx
+                    .callback_at::<String, _>(spawn_id, "spawn", |_step, _id| async { Ok(()) })
+                    .spawn()
+                    .await?;
+                ctx.wait(Duration::from_secs(1)).name("tail").await?;
+                Ok::<_, BoxError>((first, second))
+            },
+            (),
+        )
+        .await
+        .expect("runner");
+    assert!(result.is_success(), "{result}");
+    assert_eq!(
+        result.output(),
+        Some(&("first".to_owned(), "second".to_owned()))
+    );
+    assert!(result.invocation_count() >= 2, "{result}");
+    let future = at(&result, "order-future");
+    assert_eq!(future.sub_type(), Some("Callback"));
+    let spawn = at(&result, "order-spawn");
+    assert_eq!(spawn.sub_type(), Some("Callback"));
+}
+
+/// What one invocation saw of a callback failure: its callback kind, its
+/// full source chain, and the wire record attached to it.
+#[derive(Debug, Clone, PartialEq)]
+struct ErrorView {
+    kind: String,
+    chain: String,
+    wire: Option<crate::WireError>,
+}
+
+/// Runs a failing callback through `which` (0: native, 1: `callback_at`)
+/// and returns one view per invocation. The trailing wait forces replay.
+async fn callback_error_views(
+    which: u8,
+    reply: CallbackReply,
+    submitter_fails: bool,
+) -> Vec<ErrorView> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let result = LocalRunner::new()
+        .callback(reply)
+        .run(
+            move |(): (), ctx: DurableContext| {
+                let sink = Arc::clone(&sink);
+                async move {
+                    let submit = move |_step: crate::StepContext, _cb: String| async move {
+                        if submitter_fails {
+                            Err::<(), BoxError>("submit failed".into())
+                        } else {
+                            Ok(())
+                        }
+                    };
+                    let outcome = if which == 0 {
+                        ctx.wait_for_callback::<String>(submit).name("a").await
+                    } else {
+                        let id = explicit(&ctx, "callback", ID);
+                        ctx.callback_at::<String, _>(id, "a", submit).await
+                    };
+                    let Err(err) = outcome else {
+                        return Err("the callback must fail".into());
+                    };
+                    let kind = match err.kind() {
+                        crate::OperationErrorKind::Callback(callback) => {
+                            format!("{:?}", callback.kind())
+                        }
+                        other => format!("not a callback error: {other:?}"),
+                    };
+                    sink.lock().expect("not poisoned").push(ErrorView {
+                        kind,
+                        chain: format!("{err:#}"),
+                        wire: err.wire().cloned(),
+                    });
+                    ctx.wait(Duration::from_secs(1)).name("tail").await?;
+                    Ok::<_, BoxError>(())
+                }
+            },
+            (),
+        )
+        .await
+        .expect("runner");
+    assert!(result.is_success(), "{result}");
+    let seen = seen.lock().expect("not poisoned").clone();
+    assert!(seen.len() >= 2, "live and replayed views: {seen:?}");
+    seen
+}
+
+/// `callback_at` returns the native live error and the native replayed
+/// error for the given reply.
+async fn assert_native_callback_sources(reply: impl Fn() -> CallbackReply, submitter_fails: bool) {
+    let native = callback_error_views(0, reply(), submitter_fails).await;
+    let explicit = callback_error_views(1, reply(), submitter_fails).await;
+    assert_eq!(explicit.len(), native.len());
+    for (invocation, (native, explicit)) in native.iter().zip(&explicit).enumerate() {
+        assert_eq!(explicit.kind, native.kind, "invocation {invocation}");
+        assert_eq!(explicit.chain, native.chain, "invocation {invocation}");
+        assert_eq!(explicit.wire, native.wire, "invocation {invocation}");
+    }
+}
+
+#[tokio::test]
+async fn callback_at_matches_native_external_failure_sources() {
+    assert_native_callback_sources(
+        || CallbackReply::failure(crate::test_util::CallbackFailure::new("Declined", "no")),
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn callback_at_matches_native_timeout_sources() {
+    assert_native_callback_sources(CallbackReply::timeout, false).await;
+}
+
+#[tokio::test]
+async fn callback_at_matches_native_submitter_failure_sources() {
+    assert_native_callback_sources(|| CallbackReply::success(&"ok").expect("encodes"), true).await;
+}
+
+#[tokio::test]
+async fn callback_at_matches_native_deserialization_failure_sources() {
+    assert_native_callback_sources(|| CallbackReply::success(&123_u32).expect("encodes"), false)
         .await;
 }
 

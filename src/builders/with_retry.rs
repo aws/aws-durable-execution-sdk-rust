@@ -553,6 +553,7 @@ where
             user_function: crate::child::UserFunctionPolicy::Hooks,
             summary: None,
             replay_from_own_record: false,
+            passthrough_live_error: false,
             closure: move |outer_ctx| async move {
                 crate::with_retry::retry_loop(
                     outer_ctx,
@@ -614,6 +615,7 @@ where
             user_function: crate::child::UserFunctionPolicy::Hooks,
             summary: self.summary,
             replay_from_own_record: false,
+            passthrough_live_error: false,
             // A concrete closure returning the concrete retry-loop future:
             // no erasure here: the one box is the DurableFuture below.
             closure: move |outer_ctx| async move {
@@ -703,6 +705,7 @@ mod tests {
                 user_function: crate::child::UserFunctionPolicy::Hooks,
                 summary: None,
                 replay_from_own_record: false,
+                passthrough_live_error: false,
                 closure: move |outer_ctx: DurableContext| async move {
                     let handle = outer_ctx
                         .step(move |_| async move {

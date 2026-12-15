@@ -438,6 +438,17 @@ impl<O, F, S> std::fmt::Debug for WaitForCallbackBuilder<O, F, S> {
     }
 }
 
+/// The configuration of `callback_at`: the native wait-for-callback
+/// builder, executed with an outer child context at the explicit ID.
+///
+/// The wrapper delegates every option to the native builder. So the
+/// configuration cannot diverge from `wait_for_callback`. The native
+/// builder's execution path stays separate, so a native callback does not
+/// compile the explicit-ID child path.
+pub(crate) struct CallbackAtBuilder<O, F, S = JsonSerdes> {
+    inner: WaitForCallbackBuilder<O, F, S>,
+}
+
 impl<O, F> WaitForCallbackBuilder<O, F>
 where
     O: Send + 'static,
@@ -820,6 +831,159 @@ where
             }),
             Err(future) => *future,
         }
+    }
+}
+
+impl<O, F> CallbackAtBuilder<O, F>
+where
+    O: Send + 'static,
+    F: Submitter,
+{
+    /// Creates the builder at the explicit outer ID `op_id`, named `name`.
+    pub(crate) fn new(ctx: DurableContext, op_id: OperationId, name: String, submitter: F) -> Self {
+        Self {
+            inner: WaitForCallbackBuilder::new_internal(ctx, op_id, submitter).name(name),
+        }
+    }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the first caller outside tests is a later task")
+)]
+impl<O, F, S> CallbackAtBuilder<O, F, S>
+where
+    O: Send + 'static,
+    F: Submitter,
+{
+    /// Sets a human-readable name for the callback.
+    pub(crate) fn name(mut self, name: impl Into<String>) -> Self {
+        self.inner = self.inner.name(name);
+        self
+    }
+
+    /// Sets the retry strategy for the submitter step.
+    pub(crate) fn submitter_retry<R>(mut self, strategy: R) -> Self
+    where
+        R: Fn(&crate::StepError, u32) -> crate::RetryDecision + Send + Sync + 'static,
+    {
+        self.inner = self.inner.submitter_retry(strategy);
+        self
+    }
+
+    /// Sets the submitter retry strategy from a configuration.
+    pub(crate) fn submitter_retry_config(
+        mut self,
+        config: crate::builders::RetryStrategyConfig,
+    ) -> Self {
+        self.inner = self.inner.submitter_retry_config(config);
+        self
+    }
+
+    /// Sets a hook that runs after the submitter step pauses execution.
+    pub(crate) fn submitter_on_pause<H, HFut>(mut self, hook: H) -> Self
+    where
+        H: Fn(crate::StepPauseInfo) -> HFut + Send + Sync + 'static,
+        HFut: std::future::Future<Output = Result<(), BoxError>> + Send + 'static,
+    {
+        self.inner = self.inner.submitter_on_pause(hook);
+        self
+    }
+
+    /// Sets the maximum time to wait for the callback.
+    pub(crate) fn timeout(mut self, timeout: Duration) -> Self {
+        self.inner = self.inner.timeout(timeout);
+        self
+    }
+
+    /// Sets the heartbeat timeout.
+    pub(crate) fn heartbeat_timeout(mut self, timeout: Duration) -> Self {
+        self.inner = self.inner.heartbeat_timeout(timeout);
+        self
+    }
+
+    /// Sets the result serdes.
+    pub(crate) fn serdes<S2>(self, serdes: S2) -> CallbackAtBuilder<O, F, S2>
+    where
+        S2: Serdes<O>,
+    {
+        CallbackAtBuilder {
+            inner: self.inner.serdes(serdes),
+        }
+    }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the first caller outside tests is a later task")
+)]
+impl<O, F, S> CallbackAtBuilder<O, F, S>
+where
+    O: Send + 'static,
+    F: Submitter,
+    S: Serdes<O>,
+{
+    /// Converts this builder into a [`DurableFuture`] without starting it.
+    pub(crate) fn future(self) -> DurableFuture<O> {
+        self.into_future()
+    }
+
+    /// Eagerly spawns the operation on a task.
+    pub(crate) fn spawn(self) -> DurableFuture<O> {
+        let ctx = self.inner.ctx.clone();
+        DurableFuture::spawn_started(&ctx, None, move || self.started_future())
+    }
+
+    /// The operation's future, with the outer child's start step run now.
+    fn started_future(self) -> DurableFuture<O> {
+        let execution = self.execution();
+        let ctx = execution.ctx.clone();
+        DurableFuture::for_started_operation(&ctx, execution.execute_at_explicit_outer())
+    }
+
+    /// Converts the native builder's configuration into an execution whose
+    /// `op_id` is the explicit outer child ID.
+    fn execution(self) -> crate::callback::WaitForCallbackExecution<O, F, S> {
+        let WaitForCallbackBuilder {
+            ctx,
+            op_id,
+            name,
+            timeout,
+            heartbeat_timeout,
+            submitter,
+            submitter_retry,
+            submitter_on_pause,
+            serdes,
+            _marker: _,
+        } = self.inner;
+        crate::callback::WaitForCallbackExecution {
+            ctx,
+            op_id,
+            name,
+            timeout,
+            heartbeat: heartbeat_timeout,
+            submitter,
+            submitter_retry,
+            submitter_on_pause,
+            serdes,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<O, F, S> IntoFuture for CallbackAtBuilder<O, F, S>
+where
+    O: Send + 'static,
+    F: Submitter,
+    S: Serdes<O>,
+{
+    type Output = Result<O, OperationError>;
+    type IntoFuture = DurableFuture<O>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        let execution = self.execution();
+        let ctx = execution.ctx.clone();
+        DurableFuture::for_start_step(&ctx, move || execution.execute_at_explicit_outer())
     }
 }
 

@@ -60,6 +60,10 @@ pub struct ChildBuilder<O, F, Fut, S = JsonSerdes> {
     /// Whether the child namespace starts replay at body entry from the
     /// container's own record.
     replay_from_own_record: bool,
+    /// Whether a live body error that is an [`OperationError`] is returned
+    /// directly instead of wrapped in a `ChildContextError`. The child
+    /// record still carries the failure, so replay rebuilds from it.
+    passthrough_live_error: bool,
     _marker: PhantomData<fn() -> (O, Fut)>,
 }
 
@@ -91,6 +95,7 @@ where
             summary: None,
             is_virtual: false,
             replay_from_own_record: false,
+            passthrough_live_error: false,
             _marker: PhantomData,
         }
     }
@@ -122,6 +127,14 @@ where
     /// [`DurableContext::new_child_replay_from_own_record`].
     pub(crate) fn replay_from_own_record(mut self) -> Self {
         self.replay_from_own_record = true;
+        self
+    }
+
+    /// Returns a live body error that is an [`OperationError`] directly,
+    /// without wrapping it in a `ChildContextError`. The child record
+    /// still records the failure, and replay rebuilds from that record.
+    pub(crate) fn passthrough_live_error(mut self) -> Self {
+        self.passthrough_live_error = true;
         self
     }
 
@@ -199,6 +212,7 @@ where
             summary: self.summary,
             is_virtual: self.is_virtual,
             replay_from_own_record: self.replay_from_own_record,
+            passthrough_live_error: self.passthrough_live_error,
             _marker: PhantomData,
         }
     }
@@ -438,6 +452,7 @@ where
             user_function: self.user_function,
             summary: self.summary,
             replay_from_own_record: self.replay_from_own_record,
+            passthrough_live_error: self.passthrough_live_error,
             _marker: PhantomData,
         };
 
@@ -478,13 +493,14 @@ where
             user_function: self.user_function,
             summary: None,
             replay_from_own_record: self.replay_from_own_record,
+            passthrough_live_error: self.passthrough_live_error,
             _marker: PhantomData,
         };
         DurableFuture::for_operation(&execution.ctx.clone(), execution.execute_virtual())
     }
 
     /// The operation's future, with its start step run now.
-    fn started_future(self) -> DurableFuture<O> {
+    pub(crate) fn started_future(self) -> DurableFuture<O> {
         self.build(true)
     }
 }

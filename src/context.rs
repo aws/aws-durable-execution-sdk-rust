@@ -3571,14 +3571,17 @@ impl DurableContext {
     /// keeps its own inner callback and submitter step. So the history has
     /// the two-level wait-for-callback shape.
     ///
-    /// The outer container's body runs a counter-based
-    /// `wait_for_callback`. The child namespace still starts replay from
-    /// the container's own record, so a resumed body enters replay before
-    /// its first claim.
+    /// The returned builder accepts every configuration of
+    /// [`Self::wait_for_callback`]. The outer container records the raw
+    /// callback payload, and the configured result serdes runs once, after
+    /// the container settles. The result type needs no `serde` traits when
+    /// a custom serdes decodes it.
     ///
     /// The child context normally wraps a failed callback in
     /// `ChildContext(ChildFailed)`. The returned future maps that wrapper
-    /// back to the native callback error, on live runs and on replay.
+    /// back to the native callback error on replay. A live run passes the
+    /// original callback error through the child boundary, so its source
+    /// chain is the native one.
     #[cfg_attr(
         not(all(test, feature = "test-util")),
         expect(dead_code, reason = "the first caller outside tests is a later task")
@@ -3588,26 +3591,17 @@ impl DurableContext {
         op_id: OperationId,
         name: &str,
         submitter: F,
-    ) -> DurableFuture<O>
+    ) -> crate::builders::callback::CallbackAtBuilder<O, F>
     where
-        O: Serialize + DeserializeOwned + Send + 'static,
+        O: Send + 'static,
         F: Submitter,
     {
-        let inner_name = name.to_owned();
-        let future = self
-            .run_in_child_context_at(op_id, move |child| async move {
-                let value = child
-                    .wait_for_callback::<O>(submitter)
-                    .name(inner_name)
-                    .await
-                    .map_err(crate::callback::wfcb_error_with_wire)?;
-                Ok(value)
-            })
-            .name(name)
-            .sub_type(crate::OperationSubType::CALLBACK)
-            .replay_from_own_record()
-            .future();
-        future.map_output(|result| result.map_err(crate::callback::wfcb_failure_from_child))
+        crate::builders::callback::CallbackAtBuilder::new(
+            self.clone(),
+            op_id,
+            name.to_owned(),
+            submitter,
+        )
     }
 
     /// Creates a map operation that applies a function to each item in a

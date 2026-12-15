@@ -512,6 +512,71 @@ where
         Self::run(core, rest, serdes, started)
     }
 
+    /// Runs the two-level explicit-ID callback shape. `op_id` is the ID of
+    /// the outer child context.
+    ///
+    /// The outer child context carries the raw callback payload. The inner
+    /// `wait_for_callback` uses passthrough serdes, so its result is that
+    /// raw payload. The caller's serdes runs once, on the payload the outer
+    /// container returns, as a native `wait_for_callback` applies its
+    /// serdes after its own outer context settles. A live body failure
+    /// crosses the child boundary as the original operation error; a
+    /// replay rebuilds it from the child record.
+    pub(crate) fn execute_at_explicit_outer(
+        self,
+    ) -> impl Future<Output = Result<O, OperationError>> + Send + 'static {
+        let Self {
+            ctx,
+            op_id: outer_id,
+            name,
+            timeout,
+            heartbeat,
+            submitter,
+            submitter_retry,
+            submitter_on_pause,
+            serdes,
+            ..
+        } = self;
+        let outer_wire_id = outer_id.wire().to_owned();
+        let inner_name = name.clone();
+        let outer_name = name;
+        let mut child = ctx
+            .run_in_child_context_at(outer_id, move |child| async move {
+                let inner = WaitForCallbackExecution::<String, F, PassthroughSerdes> {
+                    ctx: child.clone(),
+                    op_id: child.mint_id(),
+                    name: inner_name,
+                    timeout,
+                    heartbeat,
+                    submitter,
+                    submitter_retry,
+                    submitter_on_pause,
+                    serdes: PassthroughSerdes,
+                    _marker: std::marker::PhantomData,
+                };
+                inner
+                    .execute_started()
+                    .await
+                    .map_err(|err| Box::new(wfcb_error_with_wire(err)) as BoxError)
+            })
+            .sub_type(crate::OperationSubType::CALLBACK)
+            .serdes(PassthroughSerdes)
+            .replay_from_own_record()
+            .passthrough_live_error();
+        if let Some(name) = &outer_name {
+            child = child.name(name.clone());
+        }
+        let raw = child.started_future();
+        async move {
+            let payload = raw
+                .map_output(|result| result.map_err(wfcb_failure_from_child))
+                .await?;
+            let serdes_ctx = SerdesContext::new(&outer_wire_id, ctx.execution_arn());
+            deserialize_callback_result(&ctx, outer_name.as_deref(), &serdes, payload, serdes_ctx)
+                .await
+        }
+    }
+
     /// Splits the execution into its non-generic core and the inputs of
     /// its body.
     fn split(self) -> (WfcbCore, WfcbBody<F>, S) {
@@ -1308,13 +1373,15 @@ pub(crate) fn wfcb_error_with_wire(err: OperationError) -> OperationError {
 /// Maps a failed child context that wraps `wait_for_callback` back to the
 /// native callback error.
 ///
-/// `callback_at` runs a `wait_for_callback` inside a child context. The
-/// child boundary normally returns `ChildContext(ChildFailed)`. The outer
-/// child record carries the inner wait-for-callback failure's wire type,
-/// so rebuilding from that record gives the same callback kind, message,
-/// error data and stack trace as a direct `wait_for_callback`. The outer
-/// operation ID and status replace the child's, because the caller sees
-/// the callback operation at the explicit ID.
+/// `callback_at` runs a `wait_for_callback` inside a child context. A
+/// live body failure passes through that boundary as the original
+/// callback error, so this function returns it unchanged. Replay returns
+/// `ChildContext(ChildFailed)`. The outer child record carries the inner
+/// wait-for-callback failure's wire type, so rebuilding from that record
+/// gives the same callback kind, message, error data and stack trace as a
+/// direct `wait_for_callback`. The outer operation ID and status replace
+/// the child's, because the caller sees the callback operation at the
+/// explicit ID.
 pub(crate) fn wfcb_failure_from_child(err: OperationError) -> OperationError {
     let OperationErrorKind::ChildContext(child) = err.kind() else {
         return err;
@@ -3888,6 +3955,39 @@ mod tests {
             let (live, _) = settle_live(err).await;
             assert_live_equals_replay(&live);
         }
+    }
+
+    /// A live body error that is not a callback error becomes
+    /// `Callback(Internal)` with the original error as its source. The
+    /// explicit-ID path returns that callback error unchanged, so its
+    /// source chain is the native one.
+    #[test]
+    fn callback_at_live_internal_error_keeps_native_source() {
+        let body = || {
+            OperationError::from_kind(OperationErrorKind::ChildContext(ChildContextError::new(
+                ChildContextErrorKind::ChildFailed,
+                Some("inner".into()),
+            )))
+        };
+        let native = wfcb_live_error(body(), extract_wire_error(&body()), "native");
+        let inner = wfcb_live_error(body(), extract_wire_error(&body()), "inner");
+        let wire = inner.wire().cloned();
+        let child = crate::child::passthrough_live_operation_error(
+            crate::error::ChildFnError::from(Box::new(inner) as BoxError),
+            "outer",
+            wire,
+        );
+        let explicit = wfcb_failure_from_child(child);
+        assert!(
+            matches!(callback_kind(&explicit), Some(CallbackErrorKind::Internal)),
+            "{explicit:?}"
+        );
+        assert_eq!(format!("{explicit:#}"), format!("{native:#}"));
+        let source = std::error::Error::source(&explicit)
+            .and_then(std::error::Error::source)
+            .and_then(|source| source.downcast_ref::<OperationError>())
+            .expect("the original body error is the source");
+        assert!(matches!(source.kind(), OperationErrorKind::ChildContext(_)));
     }
 
     /// Creates the callback of a log holding `record` at the first slot.
