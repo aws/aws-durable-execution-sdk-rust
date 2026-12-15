@@ -782,7 +782,7 @@ impl EngineState {
     /// checkpoint record of ANY status. A `Started` composite counts
     /// because the resumed invocation re-enters it to replay its nested
     /// operations. The context transitions to live mode when the next ID
-    /// to be minted has no record at all.
+    /// to be generated has no record at all.
     ///
     /// An explicit-ID operation does not advance the counter, so its claim
     /// sets the replay state from its own record instead. That state holds
@@ -1456,7 +1456,7 @@ mod tests {
     /// A virtual child writes no record at its own counter ID. Its inner
     /// operations report the enclosing context as their parent. So the
     /// root's next counter ID, `1`, has no record, and the check starts
-    /// live. After the test mints `1`, the next counter ID is `2`, which has
+    /// live. After the test generates `1`, the next counter ID is `2`, which has
     /// a record, so the check reports replay.
     #[test]
     fn replay_mode_ignores_virtual_child_records() {

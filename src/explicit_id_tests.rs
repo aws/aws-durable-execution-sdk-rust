@@ -609,6 +609,87 @@ name_mismatch_test!(callback_name_mismatch_fails_replay, |ctx, id, name| {
         .await?;
 });
 
+/// A name mismatch in an unpolled `.future()` fails replay for the native
+/// callback, an explicit child context, and `callback_at`.
+///
+/// The first invocation awaits each operation and then suspends on the
+/// trailing wait. The replay finalizes the operation with a new name and
+/// drops it without polling. The trailing wait then replays successfully.
+/// Only the identity check at finalization can fail the execution.
+#[tokio::test]
+async fn unpolled_name_mismatch_fails_replay_for_every_callback_shape() {
+    for (which, label) in [
+        (0, "wait_for_callback"),
+        (1, "run_in_child_context_at"),
+        (2, "callback_at"),
+    ] {
+        let invocation = runs();
+        let seen = Arc::clone(&invocation);
+        let result = LocalRunner::new()
+            .callback(CallbackReply::success(&"ok").expect("encodes"))
+            .run(
+                move |(): (), ctx: DurableContext| {
+                    let first_run = seen.fetch_add(1, Ordering::SeqCst) == 0;
+                    async move {
+                        let name = if first_run { "a" } else { "b" };
+                        match which {
+                            0 => {
+                                let future = ctx
+                                    .wait_for_callback::<String>(|_step, _cb| async { Ok(()) })
+                                    .name(name)
+                                    .future();
+                                if first_run {
+                                    future.await?;
+                                } else {
+                                    drop(future);
+                                }
+                            }
+                            1 => {
+                                let id = explicit(&ctx, "run_in_child_context", ID);
+                                let future = ctx
+                                    .run_in_child_context_at(id, |_child| async move {
+                                        Ok::<_, BoxError>(())
+                                    })
+                                    .name(name)
+                                    .future();
+                                if first_run {
+                                    future.await?;
+                                } else {
+                                    drop(future);
+                                }
+                            }
+                            _ => {
+                                let id = explicit(&ctx, "callback", ID);
+                                let future = ctx
+                                    .callback_at::<String, _>(id, name, |_step, _cb| async {
+                                        Ok(())
+                                    })
+                                    .future();
+                                if first_run {
+                                    future.await?;
+                                } else {
+                                    drop(future);
+                                }
+                            }
+                        }
+                        ctx.wait(Duration::from_secs(1)).name("tail").await?;
+                        Ok::<_, BoxError>(())
+                    }
+                },
+                (),
+            )
+            .await
+            .expect("runner");
+
+        assert!(result.is_failure(), "{label}: {result}");
+        assert_eq!(
+            result.error_type(),
+            Some("NonDeterministicExecutionError"),
+            "{label}: {result}"
+        );
+    }
+}
+
 /// A replay that runs a different operation type at an explicit ID fails
 /// as non-deterministic.
 #[tokio::test]

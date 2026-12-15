@@ -1353,15 +1353,15 @@ fn wfcb_failed_error(wire: crate::error::WireError, wire_id: &str, status: &str)
     replayed_callback_error_with_kind(wire, wire_id, status, kind)
 }
 
-/// Gives a `wait_for_callback` error the outer FAIL record a direct
-/// `wait_for_callback` would write for it.
+/// Gives a `wait_for_callback` error the callback-classified wire record
+/// that a direct `wait_for_callback` would attach.
 ///
-/// A payload decode failure happens after the wait-for-callback context
-/// succeeded, so it carries no record. `callback_at` returns it from the
-/// body of its outer child context, and the child derives its own FAIL
-/// record from the error. Without a record, the child would write the
-/// generic error type. So this function derives the record with
-/// [`extract_wire_error`], and replay classifies the error from it.
+/// An inner `wait_for_callback` error can lack a wire record. Without
+/// one, its outer child context would write a generic FAIL type, and
+/// replay could not classify the failure. This function derives the
+/// callback-classified record with [`extract_wire_error`] and attaches it.
+/// So the child FAIL record keeps the callback type, and replay can
+/// classify it.
 pub(crate) fn wfcb_error_with_wire(err: OperationError) -> OperationError {
     if err.wire().is_some() {
         return err;

@@ -936,14 +936,29 @@ where
 
     /// The operation's future, with the outer child's start step run now.
     fn started_future(self) -> DurableFuture<O> {
-        let execution = self.execution();
-        let ctx = execution.ctx.clone();
-        DurableFuture::for_started_operation(&ctx, execution.execute_at_explicit_outer())
+        match self.execution() {
+            Ok(execution) => {
+                let ctx = execution.ctx.clone();
+                DurableFuture::for_started_operation(&ctx, execution.execute_at_explicit_outer())
+            }
+            Err(future) => *future,
+        }
     }
 
     /// Converts the native builder's configuration into an execution whose
-    /// `op_id` is the explicit outer child ID.
-    fn execution(self) -> crate::callback::WaitForCallbackExecution<O, F, S> {
+    /// `op_id` is the explicit outer child ID, or returns the error future
+    /// of a failed identity preflight.
+    fn execution(
+        self,
+    ) -> Result<crate::callback::WaitForCallbackExecution<O, F, S>, Box<DurableFuture<O>>> {
+        if let Err(err) = self.inner.ctx.preflight_replay_identity(
+            &self.inner.op_id,
+            "Context",
+            Some(crate::callback::CALLBACK_SUB_TYPE),
+            self.inner.name.as_deref(),
+        ) {
+            return Err(Box::new(DurableFuture::from_async(async move { Err(err) })));
+        }
         let WaitForCallbackBuilder {
             ctx,
             op_id,
@@ -956,7 +971,7 @@ where
             serdes,
             _marker: _,
         } = self.inner;
-        crate::callback::WaitForCallbackExecution {
+        Ok(crate::callback::WaitForCallbackExecution {
             ctx,
             op_id,
             name,
@@ -967,7 +982,7 @@ where
             submitter_on_pause,
             serdes,
             _marker: PhantomData,
-        }
+        })
     }
 }
 
@@ -981,9 +996,13 @@ where
     type IntoFuture = DurableFuture<O>;
 
     fn into_future(self) -> Self::IntoFuture {
-        let execution = self.execution();
-        let ctx = execution.ctx.clone();
-        DurableFuture::for_start_step(&ctx, move || execution.execute_at_explicit_outer())
+        match self.execution() {
+            Ok(execution) => {
+                let ctx = execution.ctx.clone();
+                DurableFuture::for_start_step(&ctx, move || execution.execute_at_explicit_outer())
+            }
+            Err(future) => *future,
+        }
     }
 }
 
