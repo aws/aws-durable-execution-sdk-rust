@@ -908,54 +908,9 @@ impl DurableContext {
         name: Option<&str>,
         rebuilding: bool,
     ) -> Self {
-        self.new_child_inner(parent_positional_id, name, rebuilding, None)
-    }
-
-    /// [`Self::new_child`] for a container whose replay mode at body entry
-    /// comes from its own record.
-    ///
-    /// A body with only explicit-ID operations does not advance the child
-    /// namespace's counter. The counter therefore cannot tell whether the
-    /// body ran before. `own_record_existed` says whether the container's
-    /// own record existed at the start of this invocation. When it did, the
-    /// child namespace is replaying at body entry: its span and
-    /// user-function hooks report replay, and the replay filter hides the
-    /// body's logs. The first claim inside the body then sets replay for
-    /// its own operation from its own ID's record or from the next counter
-    /// ID's record. The body may contain counter operations, as
-    /// `callback_at` does.
-    pub(crate) fn new_child_replay_from_own_record(
-        &self,
-        parent_positional_id: &str,
-        name: Option<&str>,
-        own_record_existed: bool,
-        rebuilding: bool,
-    ) -> Self {
-        self.new_child_inner(
-            parent_positional_id,
-            name,
-            rebuilding,
-            Some(own_record_existed),
-        )
-    }
-
-    fn new_child_inner(
-        &self,
-        parent_positional_id: &str,
-        name: Option<&str>,
-        rebuilding: bool,
-        replay_from_own_record: Option<bool>,
-    ) -> Self {
         let wire_id = crate::engine::compute_wire_id_public(parent_positional_id);
         let checkpoint_log = Arc::clone(&self.inner.engine.checkpoint_log);
-        let engine = Arc::new(match replay_from_own_record {
-            Some(own_record_existed) => EngineState::new_child_replay_from_own_record(
-                parent_positional_id,
-                checkpoint_log,
-                own_record_existed,
-            ),
-            None => EngineState::new_child(parent_positional_id, checkpoint_log),
-        });
+        let engine = Arc::new(EngineState::new_child(parent_positional_id, checkpoint_log));
         // The child namespace has its own replay high-water mark: nested
         // operations can still be replaying while the parent is already
         // live. Give it its own span, initialized from the CHILD engine's
@@ -1191,9 +1146,7 @@ impl DurableContext {
     /// up by the operation's ID and checks its name, type and subtype.
     /// A child context, map or parallel created under `id` has its own
     /// counter that starts at `id`. That namespace does not inherit the
-    /// replay state of this claim. It uses the replay rule chosen when it is
-    /// created: the counter rule, or its own container record for a child
-    /// created with `replay_from_own_record`.
+    /// replay state of this claim. It starts with the counter rule.
     #[cfg_attr(
         not(all(test, feature = "test-util")),
         expect(dead_code, reason = "the first caller outside tests is a later task")
@@ -2982,11 +2935,9 @@ impl DurableContext {
     /// nested operations. An explicit-ID operation sets replay for itself
     /// from the claimed ID's own record. It never reads or advances the
     /// counter. So a root or normal child with only explicit-ID calls
-    /// enters replay at its first explicit claim, not at body entry. A
-    /// child created with `replay_from_own_record` replays at body entry
-    /// when the container's own record existed at the start of the
-    /// invocation. User code can use this flag to suppress duplicate side
-    /// effects (e.g., logging) during replay.
+    /// enters replay at its first explicit claim, not at body entry. User
+    /// code can use this flag to suppress duplicate side effects (e.g.,
+    /// logging) during replay.
     ///
     /// # Examples
     ///
@@ -3565,23 +3516,16 @@ impl DurableContext {
     /// A callback under the operation ID `op_id`, which the caller claimed
     /// (see [`Self::claim_explicit_operation_id`]).
     ///
-    /// The outer operation is a child context with subtype `Callback` named
-    /// `name`. It takes `op_id`. Inside it, a native `wait_for_callback`
-    /// named `name` takes the first counter ID of the child context, and
-    /// keeps its own inner callback and submitter step. So the history has
-    /// the two-level wait-for-callback shape.
+    /// This is the native [`Self::wait_for_callback`] operation under the
+    /// supplied ID. Its context has subtype `WaitForCallback`, and its
+    /// callback and submitter step keep the native counter IDs inside it.
+    /// So the history has the same one-level shape as a native
+    /// wait-for-callback, and the result, error types, replay status and
+    /// lifecycle events are the native ones.
     ///
     /// The returned builder accepts every configuration of
-    /// [`Self::wait_for_callback`]. The outer container records the raw
-    /// callback payload, and the configured result serdes runs once, after
-    /// the container settles. The result type needs no `serde` traits when
-    /// a custom serdes decodes it.
-    ///
-    /// The child context normally wraps a failed callback in
-    /// `ChildContext(ChildFailed)`. The returned future maps that wrapper
-    /// back to the native callback error on replay. A live run passes the
-    /// original callback error through the child boundary, so its source
-    /// chain is the native one.
+    /// [`Self::wait_for_callback`]. The result type needs no `serde` traits
+    /// when a custom serdes decodes it.
     #[cfg_attr(
         not(all(test, feature = "test-util")),
         expect(dead_code, reason = "the first caller outside tests is a later task")
@@ -3591,17 +3535,12 @@ impl DurableContext {
         op_id: OperationId,
         name: &str,
         submitter: F,
-    ) -> crate::builders::callback::CallbackAtBuilder<O, F>
+    ) -> WaitForCallbackBuilder<O, F>
     where
         O: Send + 'static,
         F: Submitter,
     {
-        crate::builders::callback::CallbackAtBuilder::new(
-            self.clone(),
-            op_id,
-            name.to_owned(),
-            submitter,
-        )
+        self.wait_for_callback_at(op_id, submitter).name(name)
     }
 
     /// Creates a map operation that applies a function to each item in a

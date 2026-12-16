@@ -343,10 +343,10 @@ async fn create_callback_runs_under_explicit_id() {
     assert_eq!(at(&result, "1").name(), Some("tail"));
 }
 
-/// The outer container has the supplied ID, and the inner operations have
-/// the two-level wait-for-callback shape.
+/// `callback_at` has the supplied ID, and the inner operations have the
+/// native one-level wait-for-callback shape.
 #[tokio::test]
-async fn callback_outer_container_takes_explicit_id_with_native_inner_shape() {
+async fn callback_at_takes_explicit_id_with_native_inner_shape() {
     let submitter_runs = runs();
     let counted = Arc::clone(&submitter_runs);
     let result = LocalRunner::new()
@@ -376,24 +376,18 @@ async fn callback_outer_container_takes_explicit_id_with_native_inner_shape() {
 
     let outer = at(&result, ID);
     assert_eq!(outer.kind(), OperationKind::Context);
-    assert_eq!(outer.sub_type(), Some("Callback"));
+    assert_eq!(outer.sub_type(), Some("WaitForCallback"));
     assert_eq!(outer.name(), Some("a"));
     assert_eq!(outer.parent_id(), None);
 
-    let inner = at(&result, &format!("{ID}-1"));
-    assert_eq!(inner.kind(), OperationKind::Context);
-    assert_eq!(inner.sub_type(), Some("WaitForCallback"));
-    assert_eq!(inner.name(), Some("a"));
-    assert_eq!(inner.parent_id(), Some(outer.id()));
-
-    let callback = at(&result, &format!("{ID}-1-1"));
+    let callback = at(&result, &format!("{ID}-1"));
     assert_eq!(callback.kind(), OperationKind::Callback);
     assert_eq!(callback.name(), None, "the inner callback has no name");
-    assert_eq!(callback.parent_id(), Some(inner.id()));
+    assert_eq!(callback.parent_id(), Some(outer.id()));
 
-    let submitter = at(&result, &format!("{ID}-1-2"));
+    let submitter = at(&result, &format!("{ID}-2"));
     assert_eq!(submitter.kind(), OperationKind::Step);
-    assert_eq!(submitter.parent_id(), Some(inner.id()));
+    assert_eq!(submitter.parent_id(), Some(outer.id()));
     assert_eq!(at(&result, "1").name(), Some("tail"));
 }
 
@@ -939,7 +933,7 @@ async fn configured_callback_options(which: u8) -> (Option<i32>, Option<i32>) {
     if which == 0 {
         callback_options(at(&result, "1-1"))
     } else {
-        callback_options(at(&result, &format!("{ID}-1-1")))
+        callback_options(at(&result, &format!("{ID}-1")))
     }
 }
 
@@ -1014,7 +1008,7 @@ async fn submitter_retry_runs(which: u8, configured: bool) -> (usize, u32) {
     let submitter_id = if which == 0 {
         "1-2".to_owned()
     } else {
-        format!("{ID}-1-2")
+        format!("{ID}-2")
     };
     let submitter = at(&result, &submitter_id);
     let attempt = match submitter.details() {
@@ -1129,8 +1123,8 @@ async fn callback_at_matches_native_custom_serdes_and_raw_payload() {
     assert_eq!(explicit_raw, native_raw);
 }
 
-/// `.future()` and `.spawn()` start the explicit-ID callback shape, and
-/// replay returns their recorded values.
+/// `.future()` and `.spawn()` start the explicit-ID callback, and replay
+/// returns their recorded values.
 #[tokio::test]
 async fn callback_at_future_and_spawn_replay() {
     let result = LocalRunner::new()
@@ -1162,9 +1156,9 @@ async fn callback_at_future_and_spawn_replay() {
     );
     assert!(result.invocation_count() >= 2, "{result}");
     let future = at(&result, "order-future");
-    assert_eq!(future.sub_type(), Some("Callback"));
+    assert_eq!(future.sub_type(), Some("WaitForCallback"));
     let spawn = at(&result, "order-spawn");
-    assert_eq!(spawn.sub_type(), Some("Callback"));
+    assert_eq!(spawn.sub_type(), Some("WaitForCallback"));
 }
 
 /// What one invocation saw of a callback failure: its callback kind, its
@@ -1510,160 +1504,6 @@ async fn explicit_operation_between_replayed_and_new_normal_operations() {
 
 // Explicit-only containers
 
-#[derive(Clone, Default)]
-struct ReplayHooks {
-    events: Arc<Mutex<Vec<String>>>,
-    invocations: Arc<AtomicUsize>,
-}
-
-struct ReplayInstance {
-    invocation: usize,
-    events: Arc<Mutex<Vec<String>>>,
-}
-
-fn record_container(
-    events: &Arc<Mutex<Vec<String>>>,
-    invocation: usize,
-    hook: &str,
-    info: &crate::plugin::OperationInfo,
-) {
-    if info.name() == Some("explicit-container") {
-        events.lock().expect("not poisoned").push(format!(
-            "inv={invocation} hook={hook} replay={} status={:?}",
-            info.is_replay(),
-            info.status(),
-        ));
-    }
-}
-
-impl crate::plugin::PluginFactory for ReplayHooks {
-    fn create_plugin(
-        &self,
-        _info: &crate::plugin::InvocationInfo,
-    ) -> Result<Option<Box<dyn crate::plugin::Plugin>>, BoxError> {
-        let invocation = self.invocations.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok(Some(Box::new(ReplayInstance {
-            invocation,
-            events: Arc::clone(&self.events),
-        })))
-    }
-}
-
-impl crate::plugin::Plugin for ReplayInstance {
-    fn on_operation_start(&self, info: &crate::plugin::OperationInfo) -> crate::plugin::HookWork {
-        record_container(&self.events, self.invocation, "start", info);
-        Ok(None)
-    }
-
-    fn on_operation_end(&self, info: &crate::plugin::OperationInfo) -> crate::plugin::HookWork {
-        record_container(&self.events, self.invocation, "end", info);
-        Ok(None)
-    }
-
-    fn on_user_function_start(
-        &self,
-        info: &crate::plugin::OperationInfo,
-    ) -> crate::plugin::HookWork {
-        record_container(&self.events, self.invocation, "fn-start", info);
-        Ok(None)
-    }
-
-    fn on_user_function_end(
-        &self,
-        info: &crate::plugin::OperationInfo,
-        _outcome: Result<(), &crate::WireError>,
-    ) -> crate::plugin::HookWork {
-        record_container(&self.events, self.invocation, "fn-end", info);
-        Ok(None)
-    }
-}
-
-/// A container whose body holds only explicit-ID operations enters replay
-/// at body entry when its own record already existed. The entry log is
-/// hidden on the resumed invocation, and the user-function hooks report
-/// replay.
-#[tokio::test]
-async fn explicit_only_container_replays_at_body_entry() {
-    let (filtered, _all, _guard) = capture();
-    let hooks = ReplayHooks::default();
-    let events = Arc::clone(&hooks.events);
-    let entries = Arc::new(Mutex::new(Vec::new()));
-    let sink = Arc::clone(&entries);
-    let inner_runs = runs();
-    let counted = Arc::clone(&inner_runs);
-    let options = crate::Options::builder()
-        .plugin(hooks)
-        .build()
-        .expect("valid");
-    let result = LocalRunner::new()
-        .options(options)
-        .run(
-            move |(): (), ctx: DurableContext| {
-                let sink = Arc::clone(&sink);
-                let counted = Arc::clone(&counted);
-                async move {
-                    let id = explicit(&ctx, "run_in_child_context", ID);
-                    ctx.run_in_child_context_at(id, move |child| {
-                        let sink = Arc::clone(&sink);
-                        let counted = Arc::clone(&counted);
-                        async move {
-                            sink.lock()
-                                .expect("not poisoned")
-                                .push(child.is_replaying());
-                            tracing::info!("explicit-container-entry");
-                            let step_id = explicit(&child, "step", "inner");
-                            child
-                                .step_at(step_id, move |_| {
-                                    counted.fetch_add(1, Ordering::SeqCst);
-                                    async { Ok(7_u32) }
-                                })
-                                .name("inner")
-                                .await?;
-                            let wait_id = explicit(&child, "wait", "inner-wait");
-                            child
-                                .wait_at(wait_id, Duration::from_secs(1))
-                                .name("inner-wait")
-                                .await?;
-                            Ok::<_, BoxError>(())
-                        }
-                    })
-                    .name("explicit-container")
-                    .replay_from_own_record()
-                    .await?;
-                    Ok::<_, BoxError>(())
-                }
-            },
-            (),
-        )
-        .await
-        .expect("runner");
-    assert!(result.is_success(), "{result}");
-    assert_eq!(result.invocation_count(), 2, "{result}");
-    assert_eq!(*entries.lock().expect("not poisoned"), [false, true]);
-    assert_eq!(inner_runs.load(Ordering::SeqCst), 1, "the body runs once");
-    let output = text(&filtered);
-    assert_eq!(output.matches("explicit-container-entry").count(), 1);
-    let events = events.lock().expect("not poisoned").clone();
-    let expected = [
-        "inv=1 hook=start replay=false",
-        "inv=1 hook=fn-start replay=false",
-        "inv=2 hook=start replay=true",
-        "inv=2 hook=fn-start replay=true",
-        "inv=2 hook=fn-end replay=true",
-        "inv=2 hook=end replay=false",
-    ];
-    assert_eq!(events.len(), expected.len(), "{events:#?}");
-    for (event, prefix) in events.iter().zip(expected) {
-        assert!(
-            event.starts_with(prefix),
-            "expected {prefix:?}, got {event:?}"
-        );
-    }
-}
-
-/// An explicit ID that is also a counter path is claimed by that ID. It
-/// replays from its own record and leaves the counter for later counter
-/// claims.
 #[tokio::test]
 async fn explicit_id_equal_to_counter_path_replays_from_its_own_record() {
     let (filtered, _all, _guard) = capture();
@@ -1715,127 +1555,116 @@ async fn explicit_id_equal_to_counter_path_replays_from_its_own_record() {
     assert_eq!(output.matches("counter-path-before-wait").count(), 1);
 }
 
-#[derive(Clone, Default)]
-struct CallbackReplayHooks {
-    events: Arc<Mutex<Vec<String>>>,
-    invocations: Arc<AtomicUsize>,
-}
+/// A callback result serdes that succeeds on its first decode and fails on
+/// every later decode.
+struct FailOnReplayDeserializeSerdes(Arc<AtomicUsize>);
 
-struct CallbackReplayInstance {
-    invocation: usize,
-    events: Arc<Mutex<Vec<String>>>,
-}
-
-impl crate::plugin::PluginFactory for CallbackReplayHooks {
-    fn create_plugin(
+impl crate::Serdes<u32> for FailOnReplayDeserializeSerdes {
+    // reason: exercises the async-fn impl form user code writes
+    #[expect(clippy::unused_async_trait_impl)]
+    async fn serialize(
         &self,
-        _info: &crate::plugin::InvocationInfo,
-    ) -> Result<Option<Box<dyn crate::plugin::Plugin>>, BoxError> {
-        let invocation = self.invocations.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok(Some(Box::new(CallbackReplayInstance {
-            invocation,
-            events: Arc::clone(&self.events),
-        })))
+        value: u32,
+        _context: crate::serdes::SerdesContext,
+    ) -> Result<String, BoxError> {
+        Ok(serde_json::to_string(&value)?)
+    }
+
+    // reason: exercises the async-fn impl form user code writes
+    #[expect(clippy::unused_async_trait_impl)]
+    async fn deserialize(
+        &self,
+        wire: String,
+        _context: crate::serdes::SerdesContext,
+    ) -> Result<u32, BoxError> {
+        let call = self.0.fetch_add(1, Ordering::SeqCst);
+        if call == 0 {
+            Ok(serde_json::from_str(&wire)?)
+        } else {
+            Err("injected replay deserialize failure".into())
+        }
     }
 }
 
-impl crate::plugin::Plugin for CallbackReplayInstance {
-    fn on_operation_start(&self, info: &crate::plugin::OperationInfo) -> crate::plugin::HookWork {
-        self.events.lock().expect("not poisoned").push(format!(
-            "inv={} hook=start sub={:?} replay={} status={:?}",
-            self.invocation,
-            info.sub_type(),
-            info.is_replay(),
-            info.status(),
-        ));
-        Ok(None)
-    }
-
-    fn on_operation_end(&self, info: &crate::plugin::OperationInfo) -> crate::plugin::HookWork {
-        self.events.lock().expect("not poisoned").push(format!(
-            "inv={} hook=end sub={:?} replay={} status={:?}",
-            self.invocation,
-            info.sub_type(),
-            info.is_replay(),
-            info.status(),
-        ));
-        Ok(None)
-    }
-
-    fn on_user_function_start(
-        &self,
-        info: &crate::plugin::OperationInfo,
-    ) -> crate::plugin::HookWork {
-        self.events.lock().expect("not poisoned").push(format!(
-            "inv={} hook=fn-start sub={:?} replay={} status={:?}",
-            self.invocation,
-            info.sub_type(),
-            info.is_replay(),
-            info.status(),
-        ));
-        Ok(None)
-    }
-
-    fn on_user_function_end(
-        &self,
-        info: &crate::plugin::OperationInfo,
-        _outcome: Result<(), &crate::WireError>,
-    ) -> crate::plugin::HookWork {
-        self.events.lock().expect("not poisoned").push(format!(
-            "inv={} hook=fn-end sub={:?} replay={} status={:?}",
-            self.invocation,
-            info.sub_type(),
-            info.is_replay(),
-            info.status(),
-        ));
-        Ok(None)
-    }
+/// Counts lifecycle events with `event_name` for `operation_name` in a
+/// non-flattened JSON capture.
+fn lifecycle_event_count(output: &str, event_name: &str, operation_name: &str) -> usize {
+    output
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|record| {
+            let fields = record.get("fields").unwrap_or(record);
+            fields.get("message").and_then(serde_json::Value::as_str) == Some(event_name)
+                && fields
+                    .get(crate::observability::field_names::OPERATION_NAME)
+                    .and_then(serde_json::Value::as_str)
+                    == Some(operation_name)
+        })
+        .count()
 }
 
+/// A callback serdes that succeeds live but fails on replay emits no
+/// `operation_replayed`. The explicit-ID form matches the native
+/// `wait_for_callback`.
 #[tokio::test]
-async fn callback_container_replays_at_body_entry() {
-    use crate::test_util::WaitingStatus;
+async fn callback_replay_decode_failure_emits_no_operation_replayed() {
+    for which in [0_u8, 1] {
+        let (_filtered, all, _guard) = capture();
+        let decode_calls = Arc::new(AtomicUsize::new(0));
+        let result = LocalRunner::new()
+            .callback(CallbackReply::success(&7_u32).expect("encodes"))
+            .run(
+                {
+                    let decode_calls = Arc::clone(&decode_calls);
+                    move |(): (), ctx: DurableContext| {
+                        let decode_calls = Arc::clone(&decode_calls);
+                        async move {
+                            let serdes = FailOnReplayDeserializeSerdes(Arc::clone(&decode_calls));
+                            let value: u32 = if which == 0 {
+                                ctx.wait_for_callback::<u32>(|_step, _id| async { Ok(()) })
+                                    .name("decays-on-replay")
+                                    .serdes(serdes)
+                                    .await?
+                            } else {
+                                let id = explicit(&ctx, "callback", ID);
+                                ctx.callback_at::<u32, _>(
+                                    id,
+                                    "decays-on-replay",
+                                    |_step, _id| async { Ok(()) },
+                                )
+                                .serdes(serdes)
+                                .await?
+                            };
+                            // The wait suspends the execution, so the resume
+                            // replays the callback and the decode fails.
+                            ctx.wait(Duration::from_secs(1))
+                                .name("force-resume")
+                                .await?;
+                            Ok::<_, BoxError>(value)
+                        }
+                    }
+                },
+                (),
+            )
+            .await
+            .expect("runner");
 
-    let hooks = CallbackReplayHooks::default();
-    let events = Arc::clone(&hooks.events);
-    let options = crate::Options::builder()
-        .plugin(hooks)
-        .build()
-        .expect("valid");
-    let run = LocalRunner::new().options(options).run(
-        |(): (), ctx: DurableContext| async move {
-            let id = explicit(&ctx, "callback", "cb-1");
-            let value = ctx
-                .callback_at::<String, _>(id, "cb", |_step, _cb_id| async { Ok(()) })
-                .await?;
-            Ok::<_, BoxError>(value)
-        },
-        (),
-    );
-    let outer = run.operation_by_name_and_index("cb", 0);
-    outer
-        .wait_for_data(WaitingStatus::Started)
-        .await
-        .expect("started");
-    run.pause().await.expect("paused");
-    run.resume().await.expect("resumed");
-    let inner = run.operation_by_name_and_index("cb", 1);
-    inner
-        .wait_for_data(WaitingStatus::Submitted)
-        .await
-        .expect("submitted");
-    inner
-        .send_callback(CallbackReply::success(&"ok").expect("encodes"))
-        .await
-        .expect("sent");
-    let result = run.await.expect("runner");
-    assert!(result.is_success(), "{result}");
-    assert_eq!(result.output().map(String::as_str), Some("ok"));
-    let events = events.lock().expect("not poisoned").clone();
-    assert!(
-        events.iter().any(
-            |event| event.starts_with("inv=2 hook=fn-start sub=Some(\"Callback\") replay=true")
-        ),
-        "{events:#?}"
-    );
+        assert!(result.output().is_none(), "form {which}: {result}");
+        assert!(result.invocation_count() >= 2, "form {which}: {result}");
+        assert_eq!(
+            decode_calls.load(Ordering::SeqCst),
+            2,
+            "form {which}: the serdes decodes once live and once on the replay"
+        );
+        let output = text(&all);
+        assert_eq!(
+            lifecycle_event_count(
+                &output,
+                crate::observability::event_names::OPERATION_REPLAYED,
+                "decays-on-replay",
+            ),
+            0,
+            "form {which}: a failed replay decode must not emit operation_replayed. Got: {output}"
+        );
+    }
 }

@@ -6143,7 +6143,7 @@ mod pause_tests {
             [SeenPause {
                 arn: "arn:test".to_owned(),
                 step_name: Some("cb-submitter".to_owned()),
-                step_id: crate::engine::compute_wire_id_public("cb-1-2"),
+                step_id: crate::engine::compute_wire_id_public("cb-2"),
                 attempt: 1,
                 error: "down".to_owned(),
                 pauses_before: 1,
