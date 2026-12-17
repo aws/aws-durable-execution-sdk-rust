@@ -6119,6 +6119,38 @@ mod pause_tests {
         );
     }
 
+    /// The submitter step of an explicit-ID callback runs the same pause
+    /// hook, with the same step name and ID, as the native one.
+    #[tokio::test]
+    async fn callback_at_submitter_runs_on_pause() {
+        let client = pausing_client(Ok(()));
+        let ctx = context(&client, Vec::new());
+        let (seen, hook) = recording_hook(&client, Ok(()));
+        let id = ctx.claim_explicit_operation_id("callback", "cb");
+        let callback = ctx
+            .callback_at::<String, _>(id, "cb", |_step_ctx, _callback_id| async {
+                Err::<(), BoxError>("down".into())
+            })
+            .submitter_retry(pause_on)
+            .submitter_on_pause(hook);
+        let signal = Arc::clone(ctx.coordinator());
+        let ownership = Arc::clone(ctx.task_ownership());
+        let outcome =
+            crate::driver::test_support::outcome_of(ctx.clone(), ownership, signal, callback).await;
+        assert_eq!(outcome, InvocationOutcome::Pending);
+        assert_eq!(
+            *seen.lock().expect("lock"),
+            [SeenPause {
+                arn: "arn:test".to_owned(),
+                step_name: Some("cb-submitter".to_owned()),
+                step_id: crate::engine::compute_wire_id_public("cb-2"),
+                attempt: 1,
+                error: "down".to_owned(),
+                pauses_before: 1,
+            }]
+        );
+    }
+
     /// The token is 64 lowercase hex characters, the same for the same
     /// attempt, and different across executions, steps and attempts.
     #[test]

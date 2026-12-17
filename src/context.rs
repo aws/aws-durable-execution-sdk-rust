@@ -909,10 +909,8 @@ impl DurableContext {
         rebuilding: bool,
     ) -> Self {
         let wire_id = crate::engine::compute_wire_id_public(parent_positional_id);
-        let engine = Arc::new(EngineState::new_child(
-            parent_positional_id,
-            Arc::clone(&self.inner.engine.checkpoint_log),
-        ));
+        let checkpoint_log = Arc::clone(&self.inner.engine.checkpoint_log);
+        let engine = Arc::new(EngineState::new_child(parent_positional_id, checkpoint_log));
         // The child namespace has its own replay high-water mark: nested
         // operations can still be replaying while the parent is already
         // live. Give it its own span, initialized from the CHILD engine's
@@ -1070,12 +1068,11 @@ impl DurableContext {
 
     /// Mints the next operation ID (internal engine concern).
     ///
-    /// Also re-records THIS namespace's span `isReplay` flag: after each
-    /// claim, the namespace is replaying iff the NEXT operation to be
-    /// claimed in it has a checkpoint record. This keeps replay-aware log
+    /// Also re-records THIS namespace's span `isReplay` flag after the
+    /// claim. The claim returns the namespace to counter replay: replay
+    /// follows the next counter ID's record. This keeps replay-aware log
     /// filters (see `tracing_layer::ReplayFilterLayer`) in step with the
-    /// live replay status as each namespace crosses its own replay
-    /// high-water mark.
+    /// live replay status of each namespace.
     pub(crate) fn mint_id(&self) -> OperationId {
         let id = self.inner.engine.mint_id();
         self.inner.replay_span.record(
@@ -1127,6 +1124,50 @@ impl DurableContext {
     ///
     /// [`TaskOwnership`]: crate::driver::TaskOwnership
     pub(crate) fn claim_operation_id(&self, method: &'static str) -> OperationId {
+        self.check_claim(method);
+        self.mint_id()
+    }
+
+    /// Claims the operation ID `id` for the public operation `method`
+    /// without advancing this context's counter, and runs the same
+    /// context usage checks as [`Self::claim_operation_id`].
+    ///
+    /// `id` is the logical ID. The returned [`OperationId`] hashes it with
+    /// the SHA-256 wire hash that counter IDs use, so the record of the
+    /// operation is keyed by the hash of `id`.
+    ///
+    /// This skips [`Self::mint_id`], and with it the counter advance, so the
+    /// counter IDs of this context's other operations do not change. The
+    /// claim sets replay for this one operation from the claimed ID's own
+    /// record. It never reads or advances the counter. It then re-records
+    /// the namespace span's `isReplay` flag from that state.
+    /// Replay finds the operation by `id`: each operation reads its own
+    /// record through `checkpoint_view_validated`, which looks the record
+    /// up by the operation's ID and checks its name, type and subtype.
+    /// A child context, map or parallel created under `id` has its own
+    /// counter that starts at `id`. That namespace does not inherit the
+    /// replay state of this claim. It starts with the counter rule.
+    #[cfg_attr(
+        not(all(test, feature = "test-util")),
+        expect(dead_code, reason = "the first caller outside tests is a later task")
+    )]
+    pub(crate) fn claim_explicit_operation_id(
+        &self,
+        method: &'static str,
+        id: &str,
+    ) -> OperationId {
+        self.check_claim(method);
+        let id = self.inner.engine.claim_explicit_id(id);
+        self.inner.replay_span.record(
+            crate::tracing_layer::fields::IS_REPLAY,
+            self.inner.engine.is_replaying(),
+        );
+        id
+    }
+
+    /// Runs the context usage checks of [`Self::claim_operation_id`] and
+    /// records an execution-fatal error when one fails. Claims no ID.
+    fn check_claim(&self, method: &'static str) {
         let message = ACTIVE_BODY
             .try_with(|active| match active {
                 ActiveBody::Context(prefix) if prefix == self.prefix() => None,
@@ -1167,7 +1208,6 @@ impl DurableContext {
         if let Some(message) = message {
             self.coordinator().record_fatal("Error".to_owned(), message);
         }
-        self.mint_id()
     }
 
     /// Returns this namespace's `durable_execution` span. The root task (for
@@ -2888,12 +2928,16 @@ impl DurableContext {
     /// Returns whether the current invocation is in replay mode.
     ///
     /// During replay, previously-checkpointed operation results are returned
-    /// without re-execution. Replay mode lasts while the next operation to
-    /// be claimed was already claimed by a prior invocation, including a
-    /// started-but-unfinished child context, map, or parallel parent that
-    /// the resumed invocation re-enters to replay its nested operations.
-    /// User code can use this flag to suppress duplicate side effects
-    /// (e.g., logging) during replay.
+    /// without re-execution. A counter operation replays while the next
+    /// operation to be claimed was already claimed by a prior invocation.
+    /// This includes a started-but-unfinished child context, map, or
+    /// parallel parent that the resumed invocation re-enters to replay its
+    /// nested operations. An explicit-ID operation sets replay for itself
+    /// from the claimed ID's own record. It never reads or advances the
+    /// counter. So a root or normal child with only explicit-ID calls
+    /// enters replay at its first explicit claim, not at body entry. User
+    /// code can use this flag to suppress duplicate side effects (e.g.,
+    /// logging) during replay.
     ///
     /// # Examples
     ///
@@ -2950,6 +2994,17 @@ impl DurableContext {
         O: Send + 'static,
     {
         let op_id = self.claim_operation_id("step");
+        self.step_at(op_id, f)
+    }
+
+    /// [`Self::step`] under the operation ID `op_id`, which the caller
+    /// claimed (see [`Self::claim_explicit_operation_id`]).
+    pub(crate) fn step_at<O, F, Fut>(&self, op_id: OperationId, f: F) -> StepBuilder<O, F, Fut>
+    where
+        F: FnOnce(StepContext) -> Fut + Clone + Send + 'static,
+        Fut: Future<Output = Result<O, BoxError>> + Send + 'static,
+        O: Send + 'static,
+    {
         // The closure is stored unerased; the single erasure point is the
         // builder's `.future()` / `.await`, producing one DurableFuture box.
         StepBuilder::new_internal(self.clone(), op_id, f)
@@ -2984,13 +3039,14 @@ impl DurableContext {
     /// }
     /// ```
     pub fn wait(&self, duration: Duration) -> WaitBuilder {
-        // Round up to whole seconds. The service rejects `WaitSeconds: 0`,
-        // so the clamp raises a sub-second duration to one second.
-        #[expect(clippy::cast_possible_truncation)]
-        // reason: the clamp bounds the value to `1..=i32::MAX` before the cast to i32
-        let secs = (duration.as_secs_f64().ceil() as i64).clamp(1, i64::from(i32::MAX)) as i32;
         let op_id = self.claim_operation_id("wait");
-        WaitBuilder::new_internal(self.clone(), op_id, secs)
+        self.wait_at(op_id, duration)
+    }
+
+    /// [`Self::wait`] under the operation ID `op_id`, which the caller
+    /// claimed (see [`Self::claim_explicit_operation_id`]).
+    pub(crate) fn wait_at(&self, op_id: OperationId, duration: Duration) -> WaitBuilder {
+        WaitBuilder::new_internal(self.clone(), op_id, wait_seconds(duration))
     }
 
     /// Creates a durable invoke operation to call another durable function.
@@ -3056,10 +3112,25 @@ impl DurableContext {
         O: Send + 'static,
     {
         let op_id = self.claim_operation_id("invoke");
+        self.invoke_at(op_id, function_id.into(), input)
+    }
+
+    /// [`Self::invoke`] under the operation ID `op_id`, which the caller
+    /// claimed (see [`Self::claim_explicit_operation_id`]).
+    pub(crate) fn invoke_at<O, I>(
+        &self,
+        op_id: OperationId,
+        function_id: String,
+        input: I,
+    ) -> InvokeBuilder<O, I>
+    where
+        O: Send + 'static,
+        I: Serialize + Send + 'static,
+    {
         // The input is carried TYPED into the builder: the payload serdes
         // receives the owned value directly at execution time (a write-only
         // transfer), so no intermediate representation is constructed here.
-        InvokeBuilder::new_internal(self.clone(), op_id, function_id.into(), input)
+        InvokeBuilder::new_internal(self.clone(), op_id, function_id, input)
     }
 
     /// Creates a child context for fan-out / sub-orchestration.
@@ -3105,6 +3176,22 @@ impl DurableContext {
         O: Send + 'static,
     {
         let op_id = self.claim_operation_id("run_in_child_context");
+        self.run_in_child_context_at(op_id, f)
+    }
+
+    /// [`Self::run_in_child_context`] under the operation ID `op_id`,
+    /// which the caller claimed (see [`Self::claim_explicit_operation_id`]).
+    /// The child context's own counter starts at `op_id`.
+    pub(crate) fn run_in_child_context_at<O, F, Fut>(
+        &self,
+        op_id: OperationId,
+        f: F,
+    ) -> ChildBuilder<O, F, Fut>
+    where
+        F: FnOnce(DurableContext) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<O, BoxError>> + Send + 'static,
+        O: Send + 'static,
+    {
         // The closure is stored unerased; the child execution converts the
         // BoxError into the internal child-error carrier at the boundary,
         // and the single erasure point is the builder's `.future()` /
@@ -3271,6 +3358,22 @@ impl DurableContext {
         S: Clone + Send + Sync + 'static,
     {
         let op_id = self.claim_operation_id("wait_for_condition");
+        self.wait_for_condition_at(op_id, check, initial_state)
+    }
+
+    /// [`Self::wait_for_condition`] under the operation ID `op_id`, which
+    /// the caller claimed (see [`Self::claim_explicit_operation_id`]).
+    pub(crate) fn wait_for_condition_at<S, F, Fut>(
+        &self,
+        op_id: OperationId,
+        check: F,
+        initial_state: S,
+    ) -> WaitForConditionBuilder<S, F, Fut>
+    where
+        F: Fn(StepContext, S) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<S, BoxError>> + Send + 'static,
+        S: Clone + Send + Sync + 'static,
+    {
         WaitForConditionBuilder::new_internal(self.clone(), op_id, initial_state, check)
     }
 
@@ -3306,6 +3409,15 @@ impl DurableContext {
         O: Send + 'static,
     {
         let op_id = self.claim_operation_id("create_callback");
+        self.create_callback_at(op_id)
+    }
+
+    /// [`Self::create_callback`] under the operation ID `op_id`, which the
+    /// caller claimed (see [`Self::claim_explicit_operation_id`]).
+    pub(crate) fn create_callback_at<O>(&self, op_id: OperationId) -> CreateCallbackBuilder<O>
+    where
+        O: Send + 'static,
+    {
         CreateCallbackBuilder::new_internal(self.clone(), op_id)
     }
 
@@ -3383,7 +3495,52 @@ impl DurableContext {
         O: Send + 'static,
     {
         let op_id = self.claim_operation_id("wait_for_callback");
+        self.wait_for_callback_at(op_id, submitter)
+    }
+
+    /// [`Self::wait_for_callback`] under the operation ID `op_id`, which
+    /// the caller claimed (see [`Self::claim_explicit_operation_id`]).
+    /// Its inner callback and submitter step keep counter IDs inside it.
+    pub(crate) fn wait_for_callback_at<O, F>(
+        &self,
+        op_id: OperationId,
+        submitter: F,
+    ) -> WaitForCallbackBuilder<O, F>
+    where
+        O: Send + 'static,
+        F: Submitter,
+    {
         WaitForCallbackBuilder::new_internal(self.clone(), op_id, submitter)
+    }
+
+    /// A callback under the operation ID `op_id`, which the caller claimed
+    /// (see [`Self::claim_explicit_operation_id`]).
+    ///
+    /// This is the native [`Self::wait_for_callback`] operation under the
+    /// supplied ID. Its context has subtype `WaitForCallback`, and its
+    /// callback and submitter step keep the native counter IDs inside it.
+    /// So the history has the same one-level shape as a native
+    /// wait-for-callback, and the result, error types, replay status and
+    /// lifecycle events are the native ones.
+    ///
+    /// The returned builder accepts every configuration of
+    /// [`Self::wait_for_callback`]. The result type needs no `serde` traits
+    /// when a custom serdes decodes it.
+    #[cfg_attr(
+        not(all(test, feature = "test-util")),
+        expect(dead_code, reason = "the first caller outside tests is a later task")
+    )]
+    pub(crate) fn callback_at<O, F>(
+        &self,
+        op_id: OperationId,
+        name: &str,
+        submitter: F,
+    ) -> WaitForCallbackBuilder<O, F>
+    where
+        O: Send + 'static,
+        F: Submitter,
+    {
+        self.wait_for_callback_at(op_id, submitter).name(name)
     }
 
     /// Creates a map operation that applies a function to each item in a
@@ -3490,6 +3647,26 @@ impl DurableContext {
         O: Send + 'static,
     {
         let op_id = self.claim_operation_id("map");
+        self.map_at(op_id, items, f)
+    }
+
+    /// [`Self::map`] under the operation ID `op_id`, which the caller
+    /// claimed (see [`Self::claim_explicit_operation_id`]). Only the map
+    /// container takes `op_id`: item `i` has the ID `{op_id}-{i+1}`, as
+    /// for a native map.
+    pub(crate) fn map_at<Items, I, O, F, Fut>(
+        &self,
+        op_id: OperationId,
+        items: Items,
+        f: F,
+    ) -> MapBuilder<I, O, F, Fut>
+    where
+        Items: IntoIterator<Item = I>,
+        F: Fn(DurableContext, I, usize) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<O, BoxError>> + Send + 'static,
+        I: Send + 'static,
+        O: Send + 'static,
+    {
         // The closure is stored unerased; at execution it is shared as
         // `Arc<F>` and every item produces a concrete future, so the
         // internal JoinSet holds unboxed futures. The single erasure point
@@ -3555,6 +3732,22 @@ impl DurableContext {
         O: Send + 'static,
     {
         let op_id = self.claim_operation_id("parallel");
+        self.parallel_at(op_id, branches)
+    }
+
+    /// [`Self::parallel`] under the operation ID `op_id`, which the caller
+    /// claimed (see [`Self::claim_explicit_operation_id`]). Only the
+    /// parallel container takes `op_id`: branch `i` has the ID
+    /// `{op_id}-{i+1}`, as for a native parallel.
+    pub(crate) fn parallel_at<Branches, O>(
+        &self,
+        op_id: OperationId,
+        branches: Branches,
+    ) -> ParallelBuilder<O>
+    where
+        Branches: IntoIterator<Item = Branch<O>>,
+        O: Send + 'static,
+    {
         let branch_tuples: Vec<_> = branches.into_iter().map(Branch::into_parts).collect();
         ParallelBuilder::new_internal(self.clone(), op_id, branch_tuples)
     }
@@ -4217,6 +4410,16 @@ fn replay_identity_mismatch(
     }
 
     None
+}
+
+/// The seconds a wait of `duration` records: rounded up to whole seconds.
+/// The service rejects `WaitSeconds: 0`, so the clamp raises a sub-second
+/// duration to one second.
+fn wait_seconds(duration: Duration) -> i32 {
+    #[expect(clippy::cast_possible_truncation)]
+    // reason: the clamp bounds the value to `1..=i32::MAX` before the cast to i32
+    let secs = (duration.as_secs_f64().ceil() as i64).clamp(1, i64::from(i32::MAX)) as i32;
+    secs
 }
 
 /// Formats an operation's identity as a human-readable string for error

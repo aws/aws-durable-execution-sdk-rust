@@ -128,6 +128,8 @@ pub(crate) mod coordinator;
 pub(crate) mod driver;
 mod engine;
 mod error;
+#[cfg(all(test, feature = "test-util"))]
+mod explicit_id_tests;
 mod future;
 pub(crate) mod invoke;
 pub(crate) mod map_parallel; // public types re-exported from crate::builders::map_parallel

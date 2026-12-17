@@ -498,11 +498,8 @@ where
             summary,
             ..
         } = self;
-        let child_ctx = ctx.new_child_rebuilding(
-            &positional_id,
-            name.as_deref(),
-            mode == ChildRunMode::Reconstruct,
-        );
+        let rebuilding = mode == ChildRunMode::Reconstruct;
+        let child_ctx = ctx.new_child_rebuilding(&positional_id, name.as_deref(), rebuilding);
 
         // A reconstruction fires no start hook; its info is never read,
         // because only a live body reaches the runner.
@@ -852,8 +849,8 @@ fn build_succeed_update(
 
 /// Checkpoints a live child failure and returns the graded
 /// `ChildContextError`. When the `FAIL` write fails, the failure is
-/// recorded where its response arrives, and this never returns (see
-/// [`DurableContext::checkpoint_failure_unrecoverable`]).
+/// recorded where its response arrives, and this never returns
+/// (see [`DurableContext::checkpoint_failure_unrecoverable`]).
 async fn checkpoint_live_failure(
     ctx: &DurableContext,
     name: Option<&str>,

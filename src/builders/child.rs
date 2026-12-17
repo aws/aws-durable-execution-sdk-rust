@@ -463,7 +463,7 @@ where
     }
 
     /// The operation's future, with its start step run now.
-    fn started_future(self) -> DurableFuture<O> {
+    pub(crate) fn started_future(self) -> DurableFuture<O> {
         self.build(true)
     }
 }
