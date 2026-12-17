@@ -497,7 +497,7 @@ This page lists every place where the Rust SDK behaves differently from the Java
 ### Serdes failures
 
 - **JavaScript:** Every serialize or deserialize failure ends the invocation, records nothing, and the service invokes the function again.
-- **Rust:** A failure is permanent unless the serdes wraps it in `RetryableSerdesError`, which ends the invocation and records nothing, as in JavaScript; `FileSystemSerdes` marks its filesystem I/O errors and an exhausted unique-name search, and leaves its JSON, envelope and `base_path` containment errors unmarked. A permanent serialize failure after a body ran, or a permanent failure of the state round trip after a live wait-for-condition check, records `FAIL` with the error type `SerializationError`, so the body runs once; a permanent failure of the initial-state round trip, which runs before `START`, returns `SerializationFailed`, runs the check zero times and writes no update; the error kind is `SerializationFailed` for a step, an invoke or a wait-for-condition and `ChildContext(Internal)` for a child context. A `Flat` batch item, which has no record of its own, records a failed serialize or round-trip deserialize of its value as a failed item in the batch record, and a failed `result_serdes` serialize records nothing. A permanent deserialize failure of a recorded value returns a catchable error and records nothing.
+- **Rust:** A failure is permanent unless the serdes wraps it in `RetryableSerdesError`, which ends the invocation and records nothing, as in JavaScript; `FileSystemSerdes` marks its filesystem I/O errors and leaves its JSON, envelope, symlinked-payload-file and `base_path` containment errors unmarked. A permanent serialize failure after a body ran, or a permanent failure of the state round trip after a live wait-for-condition check, records `FAIL` with the error type `SerializationError`, so the body runs once; a permanent failure of the initial-state round trip, which runs before `START`, returns `SerializationFailed`, runs the check zero times and writes no update; the error kind is `SerializationFailed` for a step, an invoke or a wait-for-condition and `ChildContext(Internal)` for a child context. A `Flat` batch item, which has no record of its own, records a failed serialize or round-trip deserialize of its value as a failed item in the batch record, and a failed `result_serdes` serialize records nothing. A permanent deserialize failure of a recorded value returns a catchable error and records nothing.
 - **Why:** In JavaScript a permanent defect re-runs a body on every invocation until the execution times out. Python and Go make the same split.
 - **Decision:** JavaScript defect and Decision (2026-10-28): a serdes failure is permanent unless the serdes marks it retryable.
 - **Where:** `src/serdes.rs`, `RetryableSerdesError` and `is_retryable_serdes_error`; `src/context.rs`, `DurableContext::route_serdes_error`.
@@ -517,14 +517,6 @@ This page lists every place where the Rust SDK behaves differently from the Java
 - **Why:** `invoke::<O>` names only the output type, so the builder it returns does not name the input type, and a serializer cannot be paired with one input type.
 - **Decision:** Rust language and Decision (2026-11-07): callers write only the output type.
 - **Where:** `src/serdes.rs`, `PayloadSerializer`; `src/builders/invoke.rs`, `InvokeBuilder::payload_serdes`.
-
-### `FileSystemSerdes`
-
-- **JavaScript:** Reuses one file name per operation and reads any file reference.
-- **Rust:** Writes unique immutable files and honors file references only from SDK-written records under `base_path`.
-- **Why:** In JavaScript a retry overwrites a file an accepted checkpoint references, and external input can point at any local file.
-- **Decision:** JavaScript defect and Decision (2026-08-21, [Rust SDK #46: FileSystemSerdes: writes mutate state referenced by accepted checkpoints](https://github.com/aws/aws-durable-execution-sdk-rust/issues/46)): write unique immutable files, and honor only SDK-written file references.
-- **Where:** `src/serdes.rs`, `FileSystemSerdes`, `PayloadOrigin`.
 
 ### Preview hook
 
