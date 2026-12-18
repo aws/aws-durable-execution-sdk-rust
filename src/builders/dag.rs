@@ -569,8 +569,8 @@ pub(crate) struct TaskStartContext {
 
 /// Runs a task's native operation under its explicit ID.
 ///
-/// Internal: the scheduler calls this at task execution time. T2 has no
-/// scheduler, so nothing calls it yet.
+/// Internal: the scheduler calls this at task execution time.
+/// The scheduler is not implemented yet, so nothing calls it yet.
 pub(crate) struct TaskStart {
     run: Box<dyn FnOnce(TaskStartContext) -> TaskFuture + Send>,
 }
@@ -943,7 +943,7 @@ impl DagContext {
     }
 
     /// Runs `register`, closes the registration, validates it, and returns
-    /// the T2 not-implemented error when validation passes.
+    /// the not-implemented error when validation passes.
     fn run_registration<F>(&mut self, register: F) -> Result<DagResult, BoxError>
     where
         F: FnOnce(&mut DagContext) + Send + 'static,
@@ -1046,7 +1046,7 @@ impl<const NAMED: bool> DagBuilder<NAMED> {
 
     /// Sets the maximum number of task operations that may run at once.
     ///
-    /// The default is 40. T2 runs no task, so the value is stored for the
+    /// The default is 40. No task runs yet, so the value is stored for the
     /// scheduler.
     ///
     /// Experimental: this method may change or be removed in a future release.
@@ -1165,7 +1165,7 @@ fn dag_error_from_child(err: OperationError) -> OperationError {
     reconstructed
 }
 
-/// The T2 placeholder failure after registration passes validation.
+/// The placeholder failure after registration passes validation.
 #[derive(Debug)]
 struct DagNotImplemented;
 
@@ -1904,7 +1904,7 @@ mod tests {
                         })
                         .name("d")
                         .await
-                        .expect_err("T2 does not run tasks");
+                        .expect_err("No task runs yet");
                     let message = format!("{err:#}");
                     ctx.wait(Duration::from_secs(1)).name("tail").await?;
                     Ok::<_, BoxError>(message)
