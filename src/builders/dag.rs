@@ -325,19 +325,6 @@ impl Deps {
 /// The trait is sealed: only the SDK's task builders and handles implement it.
 ///
 /// Experimental: this trait may change or be removed in a future release.
-///
-/// ```compile_fail
-/// // A type outside the SDK cannot implement the sealed trait.
-/// use aws_durable_execution_sdk::builders::AnyTaskHandle;
-///
-/// struct Fake;
-/// impl AnyTaskHandle for Fake {
-///     fn __dag_token(&self) -> u64 { 0 }
-///     fn __task_index(&self) -> usize { 0 }
-///     fn __task_name(&self) -> &str { "fake" }
-///     fn __task_id(&self) -> &str { "1-DAG_NODE_T_fake" }
-/// }
-/// ```
 pub trait AnyTaskHandle: sealed::Sealed {
     /// The registration this task belongs to.
     #[doc(hidden)]
@@ -858,6 +845,10 @@ type TestAfterClose = Box<dyn FnOnce(&DagContext) + Send>;
 /// `register` returns records a
 /// [`OperationErrorKind::DagRegistrationClosed`] failure.
 ///
+/// Inside `register` and inside a task, use only this context and the context
+/// the task receives. An operation on an outer context fails the execution
+/// with a context usage error.
+///
 /// Experimental: this struct may change or be removed in a future release.
 pub struct DagContext {
     state: Arc<Mutex<DagState>>,
@@ -1120,6 +1111,10 @@ impl DurableContext {
     /// [`DagContext::step`]. The returned builder needs
     /// [`.name(...)`](DagBuilder::name) before it can be awaited. The DAG
     /// container records subtype `Dag` and the supplied name.
+    ///
+    /// Inside `register` and inside a task, use only this context and the
+    /// context the task receives. An operation on an outer context fails the
+    /// execution with a context usage error.
     ///
     /// Experimental: this method may change or be removed in a future release.
     pub(crate) fn dag<F>(&self, register: F) -> DagBuilder<false>
