@@ -72,7 +72,7 @@ impl OperationSubType {
     /// `Dag`: a DAG container.
     ///
     /// Experimental: this constant may change or be removed in a future release.
-    pub const DAG: OperationSubType = Self(Cow::Borrowed("Dag"));
+    pub(crate) const DAG: OperationSubType = Self(Cow::Borrowed("Dag"));
 
     /// Validates `value` against the service rule.
     ///

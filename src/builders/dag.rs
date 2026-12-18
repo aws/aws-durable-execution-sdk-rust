@@ -25,6 +25,18 @@
 //! use aws_durable_execution_sdk::builders::dag::TaskStart;
 //! ```
 
+#![expect(
+    unreachable_pub,
+    reason = "the DAG API becomes public in the DAG export task"
+)]
+#![cfg_attr(
+    not(all(test, feature = "test-util")),
+    expect(
+        dead_code,
+        reason = "DAG tests run only with test-util until the export task"
+    )
+)]
+
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
@@ -238,7 +250,7 @@ impl Deps {
     /// Returns [`DepsError::TaskFailed`] when the dependency failed or has no
     /// result, and [`DepsError::TaskSkipped`] when it was skipped.
     pub fn get<T: Clone + 'static>(&self, handle: &TaskHandle<T>) -> Result<T, DepsError> {
-        match self.values.get(handle.name()) {
+        match self.values.get(handle.task_id()) {
             Some(DepsValue::Succeeded(value)) => {
                 value
                     .downcast_ref::<T>()
@@ -264,25 +276,43 @@ impl Deps {
     }
 
     /// Records a successful dependency value (internal).
-    #[allow(dead_code)]
-    pub(crate) fn insert<T>(&mut self, task: String, value: T)
+    #[cfg_attr(
+        not(all(test, feature = "test-util")),
+        expect(
+            dead_code,
+            reason = "the DAG scheduler records dependency values in a later task"
+        )
+    )]
+    pub(crate) fn insert<T>(&mut self, task_id: String, value: T)
     where
         T: Send + Sync + 'static,
     {
         self.values
-            .insert(task, DepsValue::Succeeded(Arc::new(value)));
+            .insert(task_id, DepsValue::Succeeded(Arc::new(value)));
     }
 
     /// Records a failed dependency (internal).
-    #[allow(dead_code)]
-    pub(crate) fn insert_failure(&mut self, task: String, message: String) {
-        self.values.insert(task, DepsValue::Failed(message));
+    #[cfg_attr(
+        not(all(test, feature = "test-util")),
+        expect(
+            dead_code,
+            reason = "the DAG scheduler records dependency failures in a later task"
+        )
+    )]
+    pub(crate) fn insert_failure(&mut self, task_id: String, message: String) {
+        self.values.insert(task_id, DepsValue::Failed(message));
     }
 
     /// Records a skipped dependency (internal).
-    #[allow(dead_code)]
-    pub(crate) fn insert_skipped(&mut self, task: String, reason: SkipReason) {
-        self.values.insert(task, DepsValue::Skipped(reason));
+    #[cfg_attr(
+        not(all(test, feature = "test-util")),
+        expect(
+            dead_code,
+            reason = "the DAG scheduler records dependency skips in a later task"
+        )
+    )]
+    pub(crate) fn insert_skipped(&mut self, task_id: String, reason: SkipReason) {
+        self.values.insert(task_id, DepsValue::Skipped(reason));
     }
 }
 
@@ -292,8 +322,23 @@ impl Deps {
 /// `deps(&[&a, &b])` and `after(&[&a, &b])` accept either. These methods are
 /// hidden implementation details.
 ///
+/// The trait is sealed: only the SDK's task builders and handles implement it.
+///
 /// Experimental: this trait may change or be removed in a future release.
-pub trait AnyTaskHandle {
+///
+/// ```compile_fail
+/// // A type outside the SDK cannot implement the sealed trait.
+/// use aws_durable_execution_sdk::builders::AnyTaskHandle;
+///
+/// struct Fake;
+/// impl AnyTaskHandle for Fake {
+///     fn __dag_token(&self) -> u64 { 0 }
+///     fn __task_index(&self) -> usize { 0 }
+///     fn __task_name(&self) -> &str { "fake" }
+///     fn __task_id(&self) -> &str { "1-DAG_NODE_T_fake" }
+/// }
+/// ```
+pub trait AnyTaskHandle: sealed::Sealed {
     /// The registration this task belongs to.
     #[doc(hidden)]
     fn __dag_token(&self) -> u64;
@@ -308,13 +353,22 @@ pub trait AnyTaskHandle {
     fn __task_id(&self) -> &str;
 }
 
+/// The private supertrait that seals [`AnyTaskHandle`].
+mod sealed {
+    /// Implemented only by the SDK's task builders and handles.
+    pub trait Sealed {}
+}
+
 /// A type-erased task reference used for dependency validation.
 #[derive(Debug, Clone)]
 pub(crate) struct TaskHandleRef {
     token: u64,
     index: usize,
     name: String,
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "the DAG scheduler uses the logical task ID in a later task"
+    )]
     task_id: String,
 }
 
@@ -366,6 +420,8 @@ impl<T> fmt::Debug for TaskHandle<T> {
             .finish_non_exhaustive()
     }
 }
+
+impl<T> sealed::Sealed for TaskHandle<T> {}
 
 impl<T> AnyTaskHandle for TaskHandle<T> {
     fn __dag_token(&self) -> u64 {
@@ -513,7 +569,10 @@ pub(crate) struct TaskStartContext {
     /// The claimed operation ID of the task.
     pub(crate) op_id: OperationId,
     /// The task's logical ID.
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "the DAG scheduler passes the logical task ID to task starts in a later task"
+    )]
     pub(crate) task_id: String,
     /// The task's name.
     pub(crate) name: String,
@@ -535,7 +594,10 @@ impl TaskStart {
     }
 
     /// Runs the task (internal).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "the DAG scheduler runs registered tasks in a later task"
+    )]
     pub(crate) fn run(self, context: TaskStartContext) -> TaskFuture {
         (self.run)(context)
     }
@@ -546,14 +608,19 @@ pub(crate) type RunIf = Arc<dyn Fn(&Deps) -> bool + Send + Sync + 'static>;
 
 struct TaskEntry {
     name: String,
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "the DAG scheduler uses the logical task ID in a later task"
+    )]
     task_id: String,
     data_deps: Vec<TaskHandleRef>,
     ordering_deps: Vec<TaskHandleRef>,
     trigger_rule: Option<TriggerRule>,
-    #[allow(dead_code)]
     run_if: Option<RunIf>,
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "the DAG scheduler calls start to run the task in a later task"
+    )]
     start: TaskStart,
 }
 
@@ -796,12 +863,9 @@ pub struct DagContext {
     state: Arc<Mutex<DagState>>,
     token: u64,
     dag_id: String,
-    #[allow(dead_code)]
     ctx: DurableContext,
-    #[allow(dead_code)]
     max_concurrency: usize,
     default_trigger_rule: TriggerRule,
-    #[allow(dead_code)]
     nesting: crate::builders::map_parallel::NestingMode,
     #[cfg(test)]
     test_after_close: Option<TestAfterClose>,
@@ -881,7 +945,7 @@ impl DagContext {
             after: Vec::new(),
             trigger_rule: None,
             run_if: None,
-            closure: Some(f),
+            closure: f,
             config: Arc::new(Mutex::new(StepTaskConfig::default())),
             _marker: PhantomData,
         }
@@ -1058,7 +1122,7 @@ impl DurableContext {
     /// container records subtype `Dag` and the supplied name.
     ///
     /// Experimental: this method may change or be removed in a future release.
-    pub fn dag<F>(&self, register: F) -> DagBuilder<false>
+    pub(crate) fn dag<F>(&self, register: F) -> DagBuilder<false>
     where
         F: FnOnce(&mut DagContext) + Send + 'static,
     {
@@ -1279,6 +1343,29 @@ where
     })
 }
 
+/// Tracks whether a step builder still holds its closure.
+mod step_builder_state {
+    /// The closure storage for each builder state.
+    pub trait ClosureSlot<F, const NAMED: bool> {
+        /// `F` before naming and `()` after naming.
+        type Value;
+    }
+
+    /// The marker that selects the closure storage.
+    #[derive(Debug)]
+    pub struct Marker;
+
+    impl<F> ClosureSlot<F, false> for Marker {
+        type Value = F;
+    }
+
+    impl<F> ClosureSlot<F, true> for Marker {
+        type Value = ();
+    }
+}
+
+use step_builder_state::{ClosureSlot, Marker};
+
 /// Builder for a step task.
 ///
 /// Created by [`DagContext::step`]. The builder needs
@@ -1288,7 +1375,10 @@ where
 ///
 /// Experimental: this struct may change or be removed in a future release.
 #[must_use = "a task builder configures a task; drop it only after naming it"]
-pub struct StepTaskBuilder<O, F, Fut, const NAMED: bool = false> {
+pub struct StepTaskBuilder<O, F, Fut, const NAMED: bool = false>
+where
+    Marker: ClosureSlot<F, NAMED>,
+{
     dag: DagContext,
     handle: TaskHandle<O>,
     name: String,
@@ -1296,12 +1386,15 @@ pub struct StepTaskBuilder<O, F, Fut, const NAMED: bool = false> {
     after: Vec<TaskHandleRef>,
     trigger_rule: Option<TriggerRule>,
     run_if: Option<RunIf>,
-    closure: Option<F>,
+    closure: <Marker as ClosureSlot<F, NAMED>>::Value,
     config: Arc<Mutex<StepTaskConfig<O>>>,
     _marker: PhantomData<fn() -> Fut>,
 }
 
-impl<O, F, Fut, const NAMED: bool> fmt::Debug for StepTaskBuilder<O, F, Fut, NAMED> {
+impl<O, F, Fut, const NAMED: bool> fmt::Debug for StepTaskBuilder<O, F, Fut, NAMED>
+where
+    Marker: ClosureSlot<F, NAMED>,
+{
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StepTaskBuilder")
             .field("name", &self.name)
@@ -1321,47 +1414,51 @@ where
     /// underscore, and must not contain `DAG_NODE_T_`.
     ///
     /// Experimental: this method may change or be removed in a future release.
-    pub fn name(mut self, name: impl Into<String>) -> StepTaskBuilder<O, F, Fut, true> {
+    pub fn name(self, name: impl Into<String>) -> StepTaskBuilder<O, F, Fut, true> {
         let name = name.into();
-        let start = match self.closure.take() {
-            Some(closure) => step_start(closure, Arc::clone(&self.config)),
-            None => TaskStart::new(|_| {
-                Box::pin(async {
-                    Err(OperationError::from_kind(
-                        OperationErrorKind::DagInvalidTaskName(DagError::new(
-                            "missing step closure",
-                        )),
-                    ))
-                })
-            }),
-        };
+        let Self {
+            dag,
+            handle: _,
+            name: _,
+            deps,
+            after,
+            trigger_rule,
+            run_if,
+            closure,
+            config,
+            _marker,
+        } = self;
+        let start = step_start(closure, Arc::clone(&config));
         let handle = task::<O>(
-            &self.dag,
+            &dag,
             name.clone(),
-            std::mem::take(&mut self.deps),
+            deps,
             TaskConfig {
-                ordering_deps: std::mem::take(&mut self.after),
-                trigger_rule: self.trigger_rule.take(),
-                run_if: self.run_if.take(),
+                ordering_deps: after,
+                trigger_rule,
+                run_if,
             },
             start,
         );
         StepTaskBuilder {
-            dag: self.dag,
+            dag,
             handle,
             name,
             deps: Vec::new(),
             after: Vec::new(),
             trigger_rule: None,
             run_if: None,
-            closure: None,
-            config: self.config,
+            closure: (),
+            config,
             _marker: PhantomData,
         }
     }
 }
 
-impl<O: 'static, F, Fut, const NAMED: bool> StepTaskBuilder<O, F, Fut, NAMED> {
+impl<O: 'static, F, Fut, const NAMED: bool> StepTaskBuilder<O, F, Fut, NAMED>
+where
+    Marker: ClosureSlot<F, NAMED>,
+{
     /// Adds data dependencies. The callback reads their results through
     /// [`Deps::get`].
     ///
@@ -1493,7 +1590,10 @@ impl<O: 'static, F, Fut, const NAMED: bool> StepTaskBuilder<O, F, Fut, NAMED> {
     }
 }
 
-impl<O, F, Fut> StepTaskBuilder<O, F, Fut, true> {
+impl<O, F, Fut> StepTaskBuilder<O, F, Fut, true>
+where
+    Marker: ClosureSlot<F, true>,
+{
     /// Returns a clone of this task's handle.
     ///
     /// Use it to read the task's result in a dependent callback while the
@@ -1505,7 +1605,15 @@ impl<O, F, Fut> StepTaskBuilder<O, F, Fut, true> {
     }
 }
 
-impl<O, F, Fut> AnyTaskHandle for StepTaskBuilder<O, F, Fut, true> {
+impl<O, F, Fut> sealed::Sealed for StepTaskBuilder<O, F, Fut, true> where
+    Marker: ClosureSlot<F, true>
+{
+}
+
+impl<O, F, Fut> AnyTaskHandle for StepTaskBuilder<O, F, Fut, true>
+where
+    Marker: ClosureSlot<F, true>,
+{
     fn __dag_token(&self) -> u64 {
         self.handle.__dag_token()
     }
@@ -1523,7 +1631,10 @@ impl<O, F, Fut> AnyTaskHandle for StepTaskBuilder<O, F, Fut, true> {
     }
 }
 
-impl<O, F, Fut> std::ops::Deref for StepTaskBuilder<O, F, Fut, true> {
+impl<O, F, Fut> std::ops::Deref for StepTaskBuilder<O, F, Fut, true>
+where
+    Marker: ClosureSlot<F, true>,
+{
     type Target = TaskHandle<O>;
 
     fn deref(&self) -> &Self::Target {
@@ -1851,11 +1962,121 @@ mod tests {
             task_id: "1-DAG_NODE_T_a".to_owned(),
             _marker: PhantomData,
         };
-        d.insert("a".to_owned(), 7_u32);
+        d.insert("1-DAG_NODE_T_a".to_owned(), 7_u32);
         assert_eq!(d.get(&handle).expect("value"), 7);
-        d.insert_skipped("a".to_owned(), SkipReason::TriggerRule);
+        d.insert_skipped("1-DAG_NODE_T_a".to_owned(), SkipReason::TriggerRule);
         assert!(matches!(d.get(&handle), Err(DepsError::TaskSkipped { .. })));
-        d.insert_failure("a".to_owned(), "boom".to_owned());
+        d.insert_failure("1-DAG_NODE_T_a".to_owned(), "boom".to_owned());
         assert!(matches!(d.get(&handle), Err(DepsError::TaskFailed { .. })));
+    }
+
+    #[test]
+    fn deps_are_keyed_by_logical_task_id() {
+        let local_context = DagContext::test_context("1");
+        let local = local_context
+            .step(|_deps, _ctx| async { Ok::<_, BoxError>(7_u32) })
+            .name("a")
+            .handle();
+        let other_context = DagContext::test_context("2");
+        let other = other_context
+            .step(|_deps, _ctx| async { Ok::<_, BoxError>(99_u32) })
+            .name("a")
+            .handle();
+        assert_eq!(local.name(), other.name());
+        assert_ne!(local.task_id(), other.task_id());
+
+        let mut deps = Deps::default();
+        deps.insert(local.task_id().to_owned(), 7_u32);
+        assert_eq!(deps.get(&local).expect("local value"), 7);
+        assert!(matches!(
+            deps.get(&other),
+            Err(DepsError::TaskFailed { task, .. }) if task == "a"
+        ));
+    }
+
+    #[test]
+    fn trigger_rule_and_skip_reason_surface_is_usable() {
+        let rules = [
+            TriggerRule::AllSuccess,
+            TriggerRule::AllFailed,
+            TriggerRule::AllDone,
+            TriggerRule::AnySuccess,
+            TriggerRule::AnyFailed,
+            TriggerRule::NoneFailed,
+        ];
+        let constants = [
+            TriggerRule::ALL_SUCCESS,
+            TriggerRule::ALL_FAILED,
+            TriggerRule::ALL_DONE,
+            TriggerRule::ANY_SUCCESS,
+            TriggerRule::ANY_FAILED,
+            TriggerRule::NONE_FAILED,
+        ];
+        for (rule, constant) in rules.into_iter().zip(constants) {
+            assert_eq!(rule, constant);
+        }
+
+        assert_eq!(SkipReason::TRIGGER_RULE, SkipReason::TriggerRule);
+        assert_eq!(SkipReason::RUN_IF_PREDICATE, SkipReason::RunIfPredicate);
+    }
+
+    #[test]
+    fn task_handle_methods_are_usable() {
+        let d = DagContext::test_context("1");
+        let handle = d
+            .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+            .name("a")
+            .handle();
+        let handle = handle.after(&[]);
+        let handle = handle.trigger_rule(TriggerRule::AllDone);
+        handle.set_run_if(Arc::new(|_| true));
+    }
+
+    #[test]
+    fn dag_builder_configuration_is_usable() {
+        let ctx = DurableContext::test_context();
+        let _builder = ctx
+            .dag(|_| {})
+            .name("d")
+            .max_concurrency(1)
+            .default_trigger_rule(TriggerRule::AllSuccess)
+            .nesting(crate::builders::map_parallel::NestingMode::Normal);
+    }
+
+    #[test]
+    fn step_builder_configuration_is_usable() {
+        let d = DagContext::test_context("1");
+        let builder = d
+            .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+            .run_if(|_| true)
+            .retry_strategy(|_, _| crate::RetryDecision::retry(Duration::from_secs(1)))
+            .retry_strategy_config(crate::builders::RetryStrategyConfig::builder().build())
+            .serdes(crate::JsonSerdes)
+            .semantics(crate::StepSemantics::AtLeastOnce)
+            .sub_type(OperationSubType::STEP)
+            .on_pause(|_| async { Ok::<_, BoxError>(()) });
+        let _ = builder.name("configured");
+    }
+
+    mod reexports {
+        #[test]
+        fn builders_reexports_are_crate_visible() {
+            use crate::builders as b;
+
+            fn assert_type<T: ?Sized>() {
+                let _: Option<&T> = None;
+            }
+
+            assert_type::<b::DagBuilder>();
+            assert_type::<b::DagContext>();
+            assert_type::<b::DagResult>();
+            assert_type::<b::Deps>();
+            assert_type::<b::DepsError>();
+            assert_type::<b::SkipReason>();
+            assert_type::<b::StepTaskBuilder<u32, (), ()>>();
+            assert_type::<b::TaskHandle<u32>>();
+            assert_type::<b::TriggerRule>();
+            assert_type::<dyn b::AnyTaskHandle>();
+        }
     }
 }
