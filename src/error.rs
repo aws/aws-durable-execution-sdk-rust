@@ -844,6 +844,12 @@ impl OperationError {
             OperationErrorKind::ChildContext(_) => "child_context",
             OperationErrorKind::Combinator(_) => "combinator",
             OperationErrorKind::NonDeterministicExecution(_) => "non_deterministic_execution",
+            OperationErrorKind::DagInvalidTaskName(_)
+            | OperationErrorKind::DagDuplicateTask(_)
+            | OperationErrorKind::DagForeignDependency(_)
+            | OperationErrorKind::DagCycle(_)
+            | OperationErrorKind::DagRegistrationClosed(_)
+            | OperationErrorKind::DagUnsupportedTriggerRule(_) => "dag",
         }
     }
 }
@@ -875,6 +881,12 @@ impl Error for OperationError {
             OperationErrorKind::ChildContext(e) => Some(e),
             OperationErrorKind::Combinator(e) => Some(e),
             OperationErrorKind::NonDeterministicExecution(e) => Some(e),
+            OperationErrorKind::DagInvalidTaskName(e)
+            | OperationErrorKind::DagDuplicateTask(e)
+            | OperationErrorKind::DagForeignDependency(e)
+            | OperationErrorKind::DagCycle(e)
+            | OperationErrorKind::DagRegistrationClosed(e)
+            | OperationErrorKind::DagUnsupportedTriggerRule(e) => Some(e),
         }
     }
 }
@@ -912,6 +924,25 @@ pub enum OperationErrorKind {
     /// The handler produced operations in a different order than the
     /// checkpointed history: the execution is non-deterministic.
     NonDeterministicExecution(NonDeterministicExecutionError),
+    /// A DAG task name is invalid.
+    /// Experimental: this variant may change or be removed in a future release.
+    DagInvalidTaskName(DagError),
+    /// A DAG contains two tasks with the same name.
+    /// Experimental: this variant may change or be removed in a future release.
+    DagDuplicateTask(DagError),
+    /// A DAG task depends on a handle from another DAG or on a handle this
+    /// DAG's registration did not create.
+    /// Experimental: this variant may change or be removed in a future release.
+    DagForeignDependency(DagError),
+    /// The DAG's dependency graph contains a cycle.
+    /// Experimental: this variant may change or be removed in a future release.
+    DagCycle(DagError),
+    /// A task method was called on a DAG context after registration closed.
+    /// Experimental: this variant may change or be removed in a future release.
+    DagRegistrationClosed(DagError),
+    /// A DAG task uses a trigger rule that this SDK version does not support.
+    /// Experimental: this variant may change or be removed in a future release.
+    DagUnsupportedTriggerRule(DagError),
 }
 
 impl OperationErrorKind {
@@ -927,6 +958,12 @@ impl OperationErrorKind {
             Self::ChildContext(_) => "ChildContextError",
             Self::Combinator(_) => "PromiseCombinatorError",
             Self::NonDeterministicExecution(_) => "NonDeterministicExecutionError",
+            Self::DagInvalidTaskName(_) => "DagInvalidTaskNameError",
+            Self::DagDuplicateTask(_) => "DagDuplicateTaskError",
+            Self::DagForeignDependency(_) => "DagForeignDependencyError",
+            Self::DagCycle(_) => "DagCycleError",
+            Self::DagRegistrationClosed(_) => "DagRegistrationClosedError",
+            Self::DagUnsupportedTriggerRule(_) => "DagUnsupportedTriggerRuleError",
         }
     }
 }
@@ -942,9 +979,53 @@ impl fmt::Display for OperationErrorKind {
             Self::ChildContext(e) => write!(f, "child_context: {e}"),
             Self::Combinator(e) => write!(f, "combinator: {e}"),
             Self::NonDeterministicExecution(e) => write!(f, "non_deterministic_execution: {e}"),
+            Self::DagInvalidTaskName(e) => write!(f, "dag_invalid_task_name: {e}"),
+            Self::DagDuplicateTask(e) => write!(f, "dag_duplicate_task: {e}"),
+            Self::DagForeignDependency(e) => write!(f, "dag_foreign_dependency: {e}"),
+            Self::DagCycle(e) => write!(f, "dag_cycle: {e}"),
+            Self::DagRegistrationClosed(e) => write!(f, "dag_registration_closed: {e}"),
+            Self::DagUnsupportedTriggerRule(e) => write!(f, "dag_unsupported_trigger_rule: {e}"),
         }
     }
 }
+
+/// The detail of a DAG registration error.
+///
+/// [`OperationErrorKind`] identifies which DAG error occurred. This type
+/// carries the human-readable detail. The DAG error is also an
+/// [`OperationError`], so it keeps the operation ID and wire record of the
+/// failed DAG container.
+///
+/// Experimental: this type may change or be removed in a future release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DagError {
+    message: String,
+}
+
+impl DagError {
+    /// Creates a DAG error detail (internal).
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+
+    /// The human-readable detail.
+    ///
+    /// Experimental: this method may change or be removed in a future release.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for DagError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl Error for DagError {}
 
 /// The wire `ErrorMessage` recorded for an interrupted `AtMostOnce`
 /// attempt, and the `source()` text of [`StepError::interrupted`]. It is the
@@ -2119,6 +2200,7 @@ const _: () = {
     assert_send_sync_static::<JoinFailed>();
     assert_send_sync_static::<NonDeterministicExecutionError>();
     assert_send_sync_static::<NonDeterministicExecutionErrorKind>();
+    assert_send_sync_static::<DagError>();
     assert_send_sync_static::<OperationMismatch>();
     assert_send_sync_static::<WireError>();
     assert_send_sync_static::<TypedError>();

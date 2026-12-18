@@ -173,6 +173,7 @@ macro_rules! spawn_terminal {
 pub mod callback;
 pub mod child;
 pub mod combinator;
+pub mod dag;
 pub mod invoke;
 pub mod map_parallel;
 pub mod step;
@@ -183,6 +184,10 @@ pub mod with_retry;
 pub use self::callback::{CreateCallbackBuilder, Submitter, WaitForCallbackBuilder};
 pub use self::child::ChildBuilder;
 pub use self::combinator::{JoinAllBuilder, RaceBuilder, SelectOkBuilder, TryJoinAllBuilder};
+pub use self::dag::{
+    AnyTaskHandle, DagBuilder, DagContext, DagResult, Deps, DepsError, SkipReason, StepTaskBuilder,
+    TaskHandle, TriggerRule,
+};
 pub use self::invoke::InvokeBuilder;
 pub use self::map_parallel::{MapBuilder, ParallelBuilder, ParallelMixedBuilder};
 pub use self::step::StepBuilder;

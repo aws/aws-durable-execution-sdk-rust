@@ -69,6 +69,10 @@ impl OperationSubType {
     /// `ChainedInvoke`: an invoke.
     pub const CHAINED_INVOKE: OperationSubType =
         Self(Cow::Borrowed(crate::invoke::CHAINED_INVOKE_SUB_TYPE));
+    /// `Dag`: a DAG container.
+    ///
+    /// Experimental: this constant may change or be removed in a future release.
+    pub const DAG: OperationSubType = Self(Cow::Borrowed("Dag"));
 
     /// Validates `value` against the service rule.
     ///
