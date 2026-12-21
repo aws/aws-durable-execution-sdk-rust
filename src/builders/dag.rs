@@ -1003,17 +1003,23 @@ impl DagContext {
         if let Some(hook) = self.test_after_close.take() {
             hook(self);
         }
-        let failure = {
+        let (failure, tasks, by_name) = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             self.validate_locked(&mut state);
             let failure = state.failure.take();
             state.finished = true;
             // A callback can capture a handle, which keeps this state
-            // alive. Drop the stored starts so that cycle ends here.
-            state.tasks.clear();
-            state.by_name.clear();
-            failure
+            // alive. Move the stored starts out so that cycle ends here.
+            (
+                failure,
+                std::mem::take(&mut state.tasks),
+                std::mem::take(&mut state.by_name),
+            )
         };
+        // Drop the starts after the lock is released: a captured value's
+        // destructor can call a handle method, which takes the lock.
+        drop(tasks);
+        drop(by_name);
         if let Some(failure) = failure {
             return Err(Box::new(failure.operation_error()));
         }
@@ -1104,7 +1110,7 @@ impl<const NAMED: bool> DagBuilder<NAMED> {
     /// Sets the maximum number of task operations that may run at once.
     ///
     /// The default is 40. No task runs yet, so the value is stored for the
-    /// scheduler.
+    /// scheduler. A value of 0 is invalid.
     ///
     /// Experimental: this method may change or be removed in a future release.
     pub fn max_concurrency(mut self, max_concurrency: usize) -> Self {
@@ -1578,7 +1584,7 @@ where
     /// After registration closes, the task keeps its config and the
     /// registration records [`OperationErrorKind::DagRegistrationClosed`].
     fn mutate_config(&self, mutate: impl FnOnce(&mut StepTaskConfig<O>)) {
-        {
+        if NAMED {
             let mut state = self
                 .dag
                 .state
@@ -1625,7 +1631,7 @@ where
         S2: Serdes<O>,
     {
         let serdes = Arc::new(serdes);
-        let closed = {
+        let closed = NAMED && {
             let mut state = self
                 .dag
                 .state
@@ -2318,6 +2324,115 @@ mod tests {
         let fatal = d.ctx.coordinator().fatal_error().expect("fatal error");
         assert_eq!(fatal.error_type, "DagRegistrationClosedError");
         assert!(fatal.error_message.contains('a'), "{fatal:?}");
+    }
+
+    #[test]
+    fn unnamed_builder_setters_after_the_dag_ends_do_not_fail_the_execution() {
+        let mut d = DagContext::test_context("1");
+        let _ = d.run_registration(|_| {});
+
+        let builder = d.step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) });
+        let builder = builder
+            .retry_strategy(|_, _| crate::RetryDecision::Stop)
+            .retry_strategy_config(crate::builders::RetryStrategyConfig::builder().build())
+            .semantics(crate::StepSemantics::AtLeastOnce)
+            .sub_type(OperationSubType::STEP)
+            .on_pause(|_| async { Ok::<_, BoxError>(()) })
+            .serdes(crate::JsonSerdes);
+        assert!(
+            d.ctx.coordinator().fatal_error().is_none(),
+            "an unnamed builder is not a late registration"
+        );
+
+        let _ = builder.name("late");
+        let fatal = d.ctx.coordinator().fatal_error().expect("fatal error");
+        assert_eq!(fatal.error_type, "DagRegistrationClosedError");
+        assert!(fatal.error_message.contains("late"), "{fatal:?}");
+    }
+
+    #[test]
+    fn named_builder_serdes_after_the_dag_ends_fails_the_execution() {
+        let mut d = DagContext::test_context("1");
+        let builder = d
+            .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+            .name("a");
+        let _ = d.run_registration(|_| {});
+
+        let _ = builder.serdes(crate::JsonSerdes);
+        let fatal = d.ctx.coordinator().fatal_error().expect("fatal error");
+        assert_eq!(fatal.error_type, "DagRegistrationClosedError");
+    }
+
+    #[test]
+    fn the_first_registration_error_wins() {
+        let mut d = DagContext::test_context("1");
+        let err = d
+            .run_registration(|d| {
+                let _ = d
+                    .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+                    .name("bad-name");
+                let _ = d
+                    .step(|_deps, _ctx| async { Ok::<_, BoxError>(2_u32) })
+                    .name("ok");
+                let _ = d
+                    .step(|_deps, _ctx| async { Ok::<_, BoxError>(3_u32) })
+                    .name("ok");
+            })
+            .expect_err("registration fails");
+        let kind = err
+            .downcast_ref::<OperationError>()
+            .map(OperationError::kind)
+            .expect("operation error");
+        assert!(
+            matches!(kind, OperationErrorKind::DagInvalidTaskName(_)),
+            "{kind:?}"
+        );
+    }
+
+    /// A captured value whose destructor calls a handle method.
+    struct Reenter {
+        handle: Mutex<Option<TaskHandle<u32>>>,
+    }
+
+    impl Drop for Reenter {
+        fn drop(&mut self) {
+            let handle = self
+                .handle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(handle) = handle {
+                let _ = handle.after(&[]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_captured_destructor_may_call_a_handle_method_when_the_dag_ends() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut d = DagContext::test_context("1");
+            let reenter = Arc::new(Reenter {
+                handle: Mutex::new(None),
+            });
+            let captured = Arc::clone(&reenter);
+            let handle = d
+                .step(move |_deps, _ctx| {
+                    let _ = &captured;
+                    async { Ok::<_, BoxError>(1_u32) }
+                })
+                .name("a")
+                .handle();
+            *reenter
+                .handle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(handle);
+            drop(reenter);
+            let _ = d.run_registration(|_| {});
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("run_registration returned without a deadlock");
     }
 
     #[test]
