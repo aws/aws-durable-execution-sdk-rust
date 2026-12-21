@@ -849,7 +849,7 @@ impl OperationError {
             | OperationErrorKind::DagForeignDependency(_)
             | OperationErrorKind::DagCycle(_)
             | OperationErrorKind::DagRegistrationClosed(_)
-            | OperationErrorKind::DagUnsupportedTriggerRule(_) => "dag",
+            | OperationErrorKind::DagInvalidTriggerRule(_) => "dag",
         }
     }
 }
@@ -886,7 +886,7 @@ impl Error for OperationError {
             | OperationErrorKind::DagForeignDependency(e)
             | OperationErrorKind::DagCycle(e)
             | OperationErrorKind::DagRegistrationClosed(e)
-            | OperationErrorKind::DagUnsupportedTriggerRule(e) => Some(e),
+            | OperationErrorKind::DagInvalidTriggerRule(e) => Some(e),
         }
     }
 }
@@ -942,7 +942,7 @@ pub enum OperationErrorKind {
     DagRegistrationClosed(DagError),
     /// A DAG task uses a trigger rule that this SDK version does not support.
     /// Experimental: this variant may change or be removed in a future release.
-    DagUnsupportedTriggerRule(DagError),
+    DagInvalidTriggerRule(DagError),
 }
 
 impl OperationErrorKind {
@@ -963,7 +963,7 @@ impl OperationErrorKind {
             Self::DagForeignDependency(_) => "DagForeignDependencyError",
             Self::DagCycle(_) => "DagCycleError",
             Self::DagRegistrationClosed(_) => "DagRegistrationClosedError",
-            Self::DagUnsupportedTriggerRule(_) => "DagUnsupportedTriggerRuleError",
+            Self::DagInvalidTriggerRule(_) => "DagInvalidTriggerRuleError",
         }
     }
 }
@@ -984,7 +984,7 @@ impl fmt::Display for OperationErrorKind {
             Self::DagForeignDependency(e) => write!(f, "dag_foreign_dependency: {e}"),
             Self::DagCycle(e) => write!(f, "dag_cycle: {e}"),
             Self::DagRegistrationClosed(e) => write!(f, "dag_registration_closed: {e}"),
-            Self::DagUnsupportedTriggerRule(e) => write!(f, "dag_unsupported_trigger_rule: {e}"),
+            Self::DagInvalidTriggerRule(e) => write!(f, "dag_invalid_trigger_rule: {e}"),
         }
     }
 }

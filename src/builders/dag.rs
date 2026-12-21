@@ -46,9 +46,9 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::coordinator::InvocationCoordinator;
 use crate::engine::OperationId;
 use crate::error::{DagError, OperationError, OperationErrorKind};
 use crate::serdes::{Serdes, SerdesContext};
@@ -66,7 +66,7 @@ static NEXT_DAG_TOKEN: AtomicU64 = AtomicU64::new(1);
 ///
 /// Only [`TriggerRule::AllSuccess`] is accepted in this release. Any other
 /// rule fails registration with
-/// [`OperationErrorKind::DagUnsupportedTriggerRule`].
+/// [`OperationErrorKind::DagInvalidTriggerRule`].
 ///
 /// Experimental: this enum may change or be removed in a future release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -176,7 +176,7 @@ pub enum DepsError {
     TaskFailed {
         /// The dependency task's name.
         task: String,
-        /// The dependency's native error.
+        /// The dependency's failure message.
         source: BoxError,
     },
     /// The dependency task was skipped.
@@ -448,7 +448,9 @@ impl<T> TaskHandle<T> {
     /// Adds ordering dependencies.
     ///
     /// Ordering dependencies participate in the trigger rule but do not add
-    /// values to resolved [`Deps`].
+    /// values to resolved [`Deps`]. After registration closes, the task stays
+    /// unchanged and the registration records
+    /// [`OperationErrorKind::DagRegistrationClosed`].
     ///
     /// Experimental: this method may change or be removed in a future release.
     pub fn after(self, deps: &[&dyn AnyTaskHandle]) -> Self {
@@ -458,13 +460,12 @@ impl<T> TaskHandle<T> {
 
     /// Sets the trigger rule for this task, replacing any earlier rule.
     ///
+    /// After registration closes, the task stays unchanged and the
+    /// registration records [`OperationErrorKind::DagRegistrationClosed`].
+    ///
     /// Experimental: this method may change or be removed in a future release.
     pub fn trigger_rule(self, rule: TriggerRule) -> Self {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = state.tasks.get_mut(self.index) {
-            entry.trigger_rule = Some(rule);
-        }
-        drop(state);
+        self.set_trigger_rule_ref(rule);
         self
     }
 
@@ -475,6 +476,10 @@ impl<T> TaskHandle<T> {
 
     fn add_data_dep_refs(&self, refs: &[TaskHandleRef]) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            record_late_registration(&mut state, &self.name);
+            return;
+        }
         for dep in refs {
             if !self.is_known_task(&state, dep) {
                 record_failure(
@@ -495,6 +500,10 @@ impl<T> TaskHandle<T> {
     fn add_ordering_deps(&self, deps: &[&dyn AnyTaskHandle]) {
         let refs: Vec<TaskHandleRef> = deps.iter().map(|d| TaskHandleRef::of(*d)).collect();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            record_late_registration(&mut state, &self.name);
+            return;
+        }
         for dep in &refs {
             if !self.is_known_task(&state, dep) {
                 record_failure(
@@ -514,6 +523,10 @@ impl<T> TaskHandle<T> {
 
     fn set_trigger_rule_ref(&self, rule: TriggerRule) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            record_late_registration(&mut state, &self.name);
+            return;
+        }
         if let Some(entry) = state.tasks.get_mut(self.index) {
             entry.trigger_rule = Some(rule);
         }
@@ -521,6 +534,10 @@ impl<T> TaskHandle<T> {
 
     fn set_run_if(&self, run_if: RunIf) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            record_late_registration(&mut state, &self.name);
+            return;
+        }
         if let Some(entry) = state.tasks.get_mut(self.index) {
             entry.run_if = Some(run_if);
         }
@@ -553,13 +570,7 @@ pub(crate) type TaskFuture =
 pub(crate) struct TaskStartContext {
     /// The DAG child context.
     pub(crate) ctx: DurableContext,
-    /// The claimed operation ID of the task.
-    pub(crate) op_id: OperationId,
     /// The task's logical ID.
-    #[expect(
-        dead_code,
-        reason = "the DAG scheduler passes the logical task ID to task starts in a later task"
-    )]
     pub(crate) task_id: String,
     /// The task's name.
     pub(crate) name: String,
@@ -581,9 +592,12 @@ impl TaskStart {
     }
 
     /// Runs the task (internal).
-    #[expect(
-        dead_code,
-        reason = "the DAG scheduler runs registered tasks in a later task"
+    #[cfg_attr(
+        not(all(test, feature = "test-util")),
+        expect(
+            dead_code,
+            reason = "the DAG scheduler runs registered tasks in a later task"
+        )
     )]
     pub(crate) fn run(self, context: TaskStartContext) -> TaskFuture {
         (self.run)(context)
@@ -604,9 +618,12 @@ struct TaskEntry {
     ordering_deps: Vec<TaskHandleRef>,
     trigger_rule: Option<TriggerRule>,
     run_if: Option<RunIf>,
-    #[expect(
-        dead_code,
-        reason = "the DAG scheduler calls start to run the task in a later task"
+    #[cfg_attr(
+        not(all(test, feature = "test-util")),
+        expect(
+            dead_code,
+            reason = "the DAG scheduler calls start to run the task in a later task"
+        )
     )]
     start: TaskStart,
 }
@@ -614,9 +631,15 @@ struct TaskEntry {
 #[derive(Default)]
 struct DagState {
     closed: bool,
+    /// Set once the registration phase has ended and no scheduler reads
+    /// `failure` any more.
+    finished: bool,
     tasks: Vec<TaskEntry>,
     by_name: HashMap<String, usize>,
     failure: Option<DagFailure>,
+    /// The invocation's fatal-error sink. A late mutation after
+    /// `finished` uses it because no scheduler reads `failure` then.
+    coordinator: Option<Arc<InvocationCoordinator>>,
 }
 
 #[derive(Debug, Clone)]
@@ -661,7 +684,7 @@ impl DagFailure {
             Self::Cycle => OperationErrorKind::DagCycle(detail),
             Self::RegistrationClosed { .. } => OperationErrorKind::DagRegistrationClosed(detail),
             Self::UnsupportedTriggerRule { .. } => {
-                OperationErrorKind::DagUnsupportedTriggerRule(detail)
+                OperationErrorKind::DagInvalidTriggerRule(detail)
             }
         };
         OperationError::from_kind(kind)
@@ -671,6 +694,25 @@ impl DagFailure {
 fn record_failure(state: &mut DagState, failure: DagFailure) {
     if state.failure.is_none() {
         state.failure = Some(failure);
+    }
+}
+
+/// Records a mutation that arrived after registration closed.
+///
+/// While the scheduler still runs, it reads `failure` and fails the DAG.
+/// After the DAG has ended, no reader is left, so the execution fails at
+/// once with the same error type.
+fn record_late_registration(state: &mut DagState, task: &str) {
+    let failure = DagFailure::RegistrationClosed {
+        task: task.to_owned(),
+    };
+    record_failure(state, failure.clone());
+    if state.finished
+        && let Some(coordinator) = &state.coordinator
+    {
+        let message = failure.message();
+        let kind = OperationErrorKind::DagRegistrationClosed(DagError::new(message.clone()));
+        coordinator.record_fatal(kind.wire_type_name().to_owned(), message);
     }
 }
 
@@ -696,10 +738,7 @@ pub(crate) fn task<T>(
 ) -> TaskHandle<T> {
     let mut state = d.state.lock().unwrap_or_else(PoisonError::into_inner);
     if state.closed {
-        record_failure(
-            &mut state,
-            DagFailure::RegistrationClosed { task: name.clone() },
-        );
+        record_late_registration(&mut state, &name);
         return TaskHandle {
             state: Arc::clone(&d.state),
             token: d.token,
@@ -841,9 +880,11 @@ type TestAfterClose = Box<dyn FnOnce(&DagContext) + Send>;
 /// The DAG context passed to the `register` callback.
 ///
 /// Call task methods such as [`DagContext::step`] during registration. A
-/// clone of this context shares the registration state, so a clone used after
+/// clone of this context shares the registration state. A clone used after
 /// `register` returns records a
-/// [`OperationErrorKind::DagRegistrationClosed`] failure.
+/// [`OperationErrorKind::DagRegistrationClosed`] failure for the scheduler.
+/// After the DAG has ended, the same call fails the execution with that
+/// error type, because no scheduler is left to read the record.
 ///
 /// Inside `register` and inside a task, use only this context and the context
 /// the task receives. An operation on an outer context fails the execution
@@ -889,8 +930,12 @@ impl fmt::Debug for DagContext {
 impl DagContext {
     fn new(ctx: DurableContext, config: DagRunConfig) -> Self {
         let dag_id = ctx.prefix().to_owned();
+        let coordinator = Arc::clone(ctx.coordinator());
         Self {
-            state: Arc::new(Mutex::new(DagState::default())),
+            state: Arc::new(Mutex::new(DagState {
+                coordinator: Some(coordinator),
+                ..DagState::default()
+            })),
             token: NEXT_DAG_TOKEN.fetch_add(1, Ordering::Relaxed),
             dag_id,
             ctx,
@@ -916,7 +961,7 @@ impl DagContext {
     /// Experimental: this method may change or be removed in a future release.
     pub fn step<O, F, Fut>(&self, f: F) -> StepTaskBuilder<O, F, Fut>
     where
-        O: Serialize + DeserializeOwned + Send + 'static,
+        O: Send + 'static,
         F: FnOnce(Deps, StepContext) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<O, BoxError>> + Send + 'static,
     {
@@ -938,6 +983,7 @@ impl DagContext {
             run_if: None,
             closure: f,
             config: Arc::new(Mutex::new(StepTaskConfig::default())),
+            serdes: Arc::new(crate::JsonSerdes),
             _marker: PhantomData,
         }
     }
@@ -960,7 +1006,13 @@ impl DagContext {
         let failure = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             self.validate_locked(&mut state);
-            state.failure.take()
+            let failure = state.failure.take();
+            state.finished = true;
+            // A callback can capture a handle, which keeps this state
+            // alive. Drop the stored starts so that cycle ends here.
+            state.tasks.clear();
+            state.by_name.clear();
+            failure
         };
         if let Some(failure) = failure {
             return Err(Box::new(failure.operation_error()));
@@ -989,11 +1041,16 @@ impl DagContext {
     /// A test-only context with a chosen logical DAG ID.
     #[cfg(test)]
     fn test_context(dag_id: &str) -> Self {
+        let ctx = DurableContext::test_context();
+        let coordinator = Arc::clone(ctx.coordinator());
         Self {
-            state: Arc::new(Mutex::new(DagState::default())),
+            state: Arc::new(Mutex::new(DagState {
+                coordinator: Some(coordinator),
+                ..DagState::default()
+            })),
             token: NEXT_DAG_TOKEN.fetch_add(1, Ordering::Relaxed),
             dag_id: dag_id.to_owned(),
-            ctx: DurableContext::test_context(),
+            ctx,
             max_concurrency: 40,
             default_trigger_rule: TriggerRule::AllSuccess,
             nesting: crate::builders::map_parallel::NestingMode::Normal,
@@ -1154,7 +1211,7 @@ fn dag_error_from_child(err: OperationError) -> OperationError {
         "DagForeignDependencyError" => OperationErrorKind::DagForeignDependency(detail),
         "DagCycleError" => OperationErrorKind::DagCycle(detail),
         "DagRegistrationClosedError" => OperationErrorKind::DagRegistrationClosed(detail),
-        "DagUnsupportedTriggerRuleError" => OperationErrorKind::DagUnsupportedTriggerRule(detail),
+        "DagInvalidTriggerRuleError" => OperationErrorKind::DagInvalidTriggerRule(detail),
         _ => return err,
     };
     let mut reconstructed = OperationError::from_kind(kind).with_wire(wire);
@@ -1272,7 +1329,7 @@ fn finish_step<O, F, Fut, S>(
     on_pause: Option<crate::OnPauseHook>,
 ) -> DurableFuture<O>
 where
-    O: Serialize + DeserializeOwned + Send + 'static,
+    O: Send + 'static,
     F: FnOnce(StepContext) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Result<O, BoxError>> + Send + 'static,
     S: Serdes<O>,
@@ -1293,20 +1350,25 @@ where
 }
 
 /// Builds the `start` of a step task.
-fn step_start<O, F, Fut>(f: F, config: Arc<Mutex<StepTaskConfig<O>>>) -> TaskStart
+fn step_start<O, F, Fut, S>(
+    f: F,
+    config: Arc<Mutex<StepTaskConfig<O>>>,
+    default_serdes: Arc<S>,
+) -> TaskStart
 where
-    O: Serialize + DeserializeOwned + Send + 'static,
+    O: Send + 'static,
     F: FnOnce(Deps, StepContext) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Result<O, BoxError>> + Send + 'static,
+    S: Serdes<O>,
 {
     TaskStart::new(move |context| {
         let TaskStartContext {
             ctx,
-            op_id,
+            task_id,
             name,
             deps,
-            ..
         } = context;
+        let op_id = ctx.claim_explicit_operation_id("step", &task_id);
         let config = {
             let mut guard = config.lock().unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *guard)
@@ -1318,19 +1380,14 @@ where
             sub_type,
             on_pause,
         } = config;
+        let default_serdes: Arc<dyn ErasedSerdes<O>> = default_serdes;
+        let serdes = serdes.unwrap_or(default_serdes);
         let closure = move |step_ctx: StepContext| f(deps, step_ctx);
-        let builder = ctx.step_at(op_id, closure).name(name);
-        let future = if let Some(serdes) = serdes {
-            finish_step(
-                builder.serdes(ErasedSerdesAdapter(serdes)),
-                retry_strategy,
-                semantics,
-                sub_type,
-                on_pause,
-            )
-        } else {
-            finish_step(builder, retry_strategy, semantics, sub_type, on_pause)
-        };
+        let builder = ctx
+            .step_at(op_id, closure)
+            .name(name)
+            .serdes(ErasedSerdesAdapter(serdes));
+        let future = finish_step(builder, retry_strategy, semantics, sub_type, on_pause);
         Box::pin(async move {
             let value = future.await?;
             Ok(Box::new(value) as TaskValue)
@@ -1370,7 +1427,7 @@ use step_builder_state::{ClosureSlot, Marker};
 ///
 /// Experimental: this struct may change or be removed in a future release.
 #[must_use = "a task builder configures a task; drop it only after naming it"]
-pub struct StepTaskBuilder<O, F, Fut, const NAMED: bool = false>
+pub struct StepTaskBuilder<O, F, Fut, S = crate::JsonSerdes, const NAMED: bool = false>
 where
     Marker: ClosureSlot<F, NAMED>,
 {
@@ -1383,10 +1440,11 @@ where
     run_if: Option<RunIf>,
     closure: <Marker as ClosureSlot<F, NAMED>>::Value,
     config: Arc<Mutex<StepTaskConfig<O>>>,
+    serdes: Arc<S>,
     _marker: PhantomData<fn() -> Fut>,
 }
 
-impl<O, F, Fut, const NAMED: bool> fmt::Debug for StepTaskBuilder<O, F, Fut, NAMED>
+impl<O, F, Fut, S, const NAMED: bool> fmt::Debug for StepTaskBuilder<O, F, Fut, S, NAMED>
 where
     Marker: ClosureSlot<F, NAMED>,
 {
@@ -1397,11 +1455,12 @@ where
     }
 }
 
-impl<O, F, Fut> StepTaskBuilder<O, F, Fut, false>
+impl<O, F, Fut, S> StepTaskBuilder<O, F, Fut, S, false>
 where
-    O: Serialize + DeserializeOwned + Send + 'static,
+    O: Send + 'static,
     F: FnOnce(Deps, StepContext) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Result<O, BoxError>> + Send + 'static,
+    S: Serdes<O>,
 {
     /// Sets the task name and registers the task.
     ///
@@ -1409,7 +1468,7 @@ where
     /// underscore, and must not contain `DAG_NODE_T_`.
     ///
     /// Experimental: this method may change or be removed in a future release.
-    pub fn name(self, name: impl Into<String>) -> StepTaskBuilder<O, F, Fut, true> {
+    pub fn name(self, name: impl Into<String>) -> StepTaskBuilder<O, F, Fut, S, true> {
         let name = name.into();
         let Self {
             dag,
@@ -1421,9 +1480,10 @@ where
             run_if,
             closure,
             config,
+            serdes,
             _marker,
         } = self;
-        let start = step_start(closure, Arc::clone(&config));
+        let start = step_start(closure, Arc::clone(&config), Arc::clone(&serdes));
         let handle = task::<O>(
             &dag,
             name.clone(),
@@ -1445,12 +1505,13 @@ where
             run_if: None,
             closure: (),
             config,
+            serdes,
             _marker: PhantomData,
         }
     }
 }
 
-impl<O: 'static, F, Fut, const NAMED: bool> StepTaskBuilder<O, F, Fut, NAMED>
+impl<O: 'static, F, Fut, S, const NAMED: bool> StepTaskBuilder<O, F, Fut, S, NAMED>
 where
     Marker: ClosureSlot<F, NAMED>,
 {
@@ -1512,6 +1573,26 @@ where
         self
     }
 
+    /// Runs `mutate` on the native step config when registration is open.
+    ///
+    /// After registration closes, the task keeps its config and the
+    /// registration records [`OperationErrorKind::DagRegistrationClosed`].
+    fn mutate_config(&self, mutate: impl FnOnce(&mut StepTaskConfig<O>)) {
+        {
+            let mut state = self
+                .dag
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if state.closed {
+                record_late_registration(&mut state, &self.handle.name);
+                return;
+            }
+        }
+        let mut config = self.config.lock().unwrap_or_else(PoisonError::into_inner);
+        mutate(&mut config);
+    }
+
     /// Sets the retry strategy for this task's step.
     ///
     /// Experimental: this method may change or be removed in a future release.
@@ -1519,9 +1600,7 @@ where
     where
         R: Fn(&crate::StepError, u32) -> crate::RetryDecision + Send + Sync + 'static,
     {
-        let mut config = self.config.lock().unwrap_or_else(PoisonError::into_inner);
-        config.retry_strategy = Some(Box::new(strategy));
-        drop(config);
+        self.mutate_config(|config| config.retry_strategy = Some(Box::new(strategy)));
         self
     }
 
@@ -1530,32 +1609,80 @@ where
     ///
     /// Experimental: this method may change or be removed in a future release.
     pub fn retry_strategy_config(self, config: crate::builders::RetryStrategyConfig) -> Self {
-        let mut current = self.config.lock().unwrap_or_else(PoisonError::into_inner);
-        current.retry_strategy = Some(config.into_retry_strategy());
-        drop(current);
+        self.mutate_config(|current| current.retry_strategy = Some(config.into_retry_strategy()));
         self
     }
 
     /// Sets a custom serializer/deserializer for this task's result.
     ///
+    /// The serdes becomes the builder's type parameter, as it does on a
+    /// native step builder. Only the default `JsonSerdes` needs the result
+    /// type to implement `Serialize` and `DeserializeOwned`.
+    ///
     /// Experimental: this method may change or be removed in a future release.
-    pub fn serdes<S2>(self, serdes: S2) -> Self
+    pub fn serdes<S2>(self, serdes: S2) -> StepTaskBuilder<O, F, Fut, S2, NAMED>
     where
         S2: Serdes<O>,
     {
-        let mut config = self.config.lock().unwrap_or_else(PoisonError::into_inner);
-        config.serdes = Some(Arc::new(serdes));
-        drop(config);
-        self
+        let serdes = Arc::new(serdes);
+        let closed = {
+            let mut state = self
+                .dag
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if state.closed {
+                record_late_registration(&mut state, &self.handle.name);
+                true
+            } else {
+                false
+            }
+        };
+        if closed {
+            return self.with_serdes(serdes);
+        }
+        {
+            let mut config = self.config.lock().unwrap_or_else(PoisonError::into_inner);
+            config.serdes = Some(serdes.clone());
+        }
+        self.with_serdes(serdes)
+    }
+
+    /// Replaces the builder's serdes type parameter.
+    fn with_serdes<S2>(self, serdes: Arc<S2>) -> StepTaskBuilder<O, F, Fut, S2, NAMED> {
+        let Self {
+            dag,
+            handle,
+            name,
+            deps,
+            after,
+            trigger_rule,
+            run_if,
+            closure,
+            config,
+            serdes: _,
+            _marker: _,
+        } = self;
+        StepTaskBuilder {
+            dag,
+            handle,
+            name,
+            deps,
+            after,
+            trigger_rule,
+            run_if,
+            closure,
+            config,
+            serdes,
+            _marker: PhantomData,
+        }
     }
 
     /// Sets the execution semantics for this task's step.
     ///
     /// Experimental: this method may change or be removed in a future release.
     pub fn semantics(self, semantics: crate::StepSemantics) -> Self {
-        let mut config = self.config.lock().unwrap_or_else(PoisonError::into_inner);
-        config.semantics = Some(semantics);
-        drop(config);
+        self.mutate_config(|config| config.semantics = Some(semantics));
         self
     }
 
@@ -1563,9 +1690,7 @@ where
     ///
     /// Experimental: this method may change or be removed in a future release.
     pub fn sub_type(self, sub_type: OperationSubType) -> Self {
-        let mut config = self.config.lock().unwrap_or_else(PoisonError::into_inner);
-        config.sub_type = Some(sub_type);
-        drop(config);
+        self.mutate_config(|config| config.sub_type = Some(sub_type));
         self
     }
 
@@ -1578,14 +1703,12 @@ where
         HFut: Future<Output = Result<(), BoxError>> + Send + 'static,
     {
         let hook: crate::OnPauseHook = Box::new(move |info| Box::pin(hook(info)));
-        let mut config = self.config.lock().unwrap_or_else(PoisonError::into_inner);
-        config.on_pause = Some(hook);
-        drop(config);
+        self.mutate_config(|config| config.on_pause = Some(hook));
         self
     }
 }
 
-impl<O, F, Fut> StepTaskBuilder<O, F, Fut, true>
+impl<O, F, Fut, S> StepTaskBuilder<O, F, Fut, S, true>
 where
     Marker: ClosureSlot<F, true>,
 {
@@ -1600,12 +1723,12 @@ where
     }
 }
 
-impl<O, F, Fut> sealed::Sealed for StepTaskBuilder<O, F, Fut, true> where
+impl<O, F, Fut, S> sealed::Sealed for StepTaskBuilder<O, F, Fut, S, true> where
     Marker: ClosureSlot<F, true>
 {
 }
 
-impl<O, F, Fut> AnyTaskHandle for StepTaskBuilder<O, F, Fut, true>
+impl<O, F, Fut, S> AnyTaskHandle for StepTaskBuilder<O, F, Fut, S, true>
 where
     Marker: ClosureSlot<F, true>,
 {
@@ -1626,17 +1749,6 @@ where
     }
 }
 
-impl<O, F, Fut> std::ops::Deref for StepTaskBuilder<O, F, Fut, true>
-where
-    Marker: ClosureSlot<F, true>,
-{
-    type Target = TaskHandle<O>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.handle
-    }
-}
-
 #[cfg(all(test, feature = "test-util"))]
 mod tests {
     use std::sync::Arc;
@@ -1652,34 +1764,102 @@ mod tests {
             OperationErrorKind::DagForeignDependency(_) => "foreign_dependency".to_owned(),
             OperationErrorKind::DagCycle(_) => "cycle".to_owned(),
             OperationErrorKind::DagRegistrationClosed(_) => "registration_closed".to_owned(),
-            OperationErrorKind::DagUnsupportedTriggerRule(_) => {
-                "unsupported_trigger_rule".to_owned()
-            }
+            OperationErrorKind::DagInvalidTriggerRule(_) => "unsupported_trigger_rule".to_owned(),
             other => format!("other:{other}"),
         }
     }
 
-    async fn run_dag<F>(register: F) -> TestResult<String>
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct DagOutcome {
+        kind: String,
+        operation_id: Option<String>,
+        status: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    struct DagObservation {
+        outcomes: Vec<DagOutcome>,
+        register_calls: usize,
+    }
+
+    async fn observe_dag<F>(register: F) -> (TestResult<DagOutcome>, DagObservation)
     where
         F: FnOnce(&mut DagContext) + Clone + Send + Sync + 'static,
     {
-        LocalRunner::new()
+        let observed = Arc::new(Mutex::new(DagObservation::default()));
+        let seen = Arc::clone(&observed);
+        let result = LocalRunner::new()
             .run(
                 move |(): (), ctx: DurableContext| {
                     let register = register.clone();
+                    let seen = Arc::clone(&seen);
                     async move {
-                        let kind = match ctx.dag(register).name("d").await {
-                            Ok(_) => "ok".to_owned(),
-                            Err(err) => kind_label(err.kind()),
+                        let counted = {
+                            let seen = Arc::clone(&seen);
+                            move |d: &mut DagContext| {
+                                {
+                                    let mut seen =
+                                        seen.lock().unwrap_or_else(PoisonError::into_inner);
+                                    seen.register_calls += 1;
+                                }
+                                register(d);
+                            }
                         };
+                        let outcome = match ctx.dag(counted).name("d").await {
+                            Ok(_) => DagOutcome {
+                                kind: "ok".to_owned(),
+                                operation_id: None,
+                                status: None,
+                            },
+                            Err(err) => DagOutcome {
+                                kind: kind_label(err.kind()),
+                                operation_id: err.operation_id().map(str::to_owned),
+                                status: err.status().map(str::to_owned),
+                            },
+                        };
+                        seen.lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .outcomes
+                            .push(outcome.clone());
                         ctx.wait(Duration::from_secs(1)).name("tail").await?;
-                        Ok::<_, BoxError>(kind)
+                        Ok::<_, BoxError>(outcome)
                     }
                 },
                 (),
             )
             .await
-            .expect("runner")
+            .expect("runner");
+        let observation = observed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        (result, observation)
+    }
+
+    async fn run_dag<F>(register: F) -> TestResult<DagOutcome>
+    where
+        F: FnOnce(&mut DagContext) + Clone + Send + Sync + 'static,
+    {
+        observe_dag(register).await.0
+    }
+
+    fn assert_reconstructed(outcome: &DagOutcome) {
+        assert!(outcome.operation_id.is_some(), "{outcome:?}");
+        assert_eq!(outcome.status.as_deref(), Some("FAILED"), "{outcome:?}");
+    }
+
+    fn test_config() -> DagRunConfig {
+        DagRunConfig {
+            max_concurrency: 40,
+            default_trigger_rule: TriggerRule::AllSuccess,
+            nesting: crate::builders::map_parallel::NestingMode::Normal,
+        }
+    }
+
+    fn take_start(d: &DagContext) -> TaskStart {
+        let mut state = d.state.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(state.tasks.len(), 1, "one registered task");
+        state.tasks.pop().expect("task").start
     }
 
     fn step(name: &'static str) -> impl FnOnce(&mut DagContext) + Clone + Send + Sync + 'static {
@@ -1696,8 +1876,9 @@ mod tests {
         let fetch = d
             .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
             .name("fetch");
-        assert_eq!(fetch.task_id(), "1-2-DAG_NODE_T_fetch");
-        assert_eq!(fetch.name(), "fetch");
+        let fetch_handle = fetch.handle();
+        assert_eq!(fetch_handle.task_id(), "1-2-DAG_NODE_T_fetch");
+        assert_eq!(fetch_handle.name(), "fetch");
     }
 
     #[test]
@@ -1770,7 +1951,11 @@ mod tests {
             }));
         })
         .await;
-        assert_eq!(result.output(), Some(&"registration_closed".to_owned()));
+        assert_eq!(
+            result.output().map(|outcome| outcome.kind.as_str()),
+            Some("registration_closed")
+        );
+        assert_reconstructed(result.output().expect("output"));
         assert!(result.invocation_count() >= 2, "{result}");
     }
 
@@ -1782,7 +1967,7 @@ mod tests {
             ("DagForeignDependencyError", "foreign_dependency"),
             ("DagCycleError", "cycle"),
             ("DagRegistrationClosedError", "registration_closed"),
-            ("DagUnsupportedTriggerRuleError", "unsupported_trigger_rule"),
+            ("DagInvalidTriggerRuleError", "unsupported_trigger_rule"),
         ];
         for (wire_type, expected) in rows {
             let wire = crate::WireError::new(Some(wire_type), Some("detail"));
@@ -1792,9 +1977,12 @@ mod tests {
                     None,
                 ),
             ))
-            .with_wire(wire);
+            .with_wire(wire)
+            .with_operation("op-1", "FAILED");
             let reconstructed = dag_error_from_child(child);
             assert_eq!(kind_label(reconstructed.kind()), expected);
+            assert_eq!(reconstructed.operation_id(), Some("op-1"));
+            assert_eq!(reconstructed.status(), Some("FAILED"));
             assert_eq!(
                 reconstructed.wire().and_then(crate::WireError::error_type),
                 Some(wire_type)
@@ -1805,7 +1993,11 @@ mod tests {
     #[tokio::test]
     async fn invalid_task_name_fails_live_and_replay() {
         let result = run_dag(step("bad-name")).await;
-        assert_eq!(result.output(), Some(&"invalid_task_name".to_owned()));
+        assert_eq!(
+            result.output().map(|outcome| outcome.kind.as_str()),
+            Some("invalid_task_name")
+        );
+        assert_reconstructed(result.output().expect("output"));
         assert!(result.invocation_count() >= 2, "{result}");
     }
 
@@ -1820,7 +2012,11 @@ mod tests {
                 .name("same");
         })
         .await;
-        assert_eq!(result.output(), Some(&"duplicate_task".to_owned()));
+        assert_eq!(
+            result.output().map(|outcome| outcome.kind.as_str()),
+            Some("duplicate_task")
+        );
+        assert_reconstructed(result.output().expect("output"));
         assert!(result.invocation_count() >= 2, "{result}");
     }
 
@@ -1838,7 +2034,11 @@ mod tests {
                 .deps(&[&foreign]);
         })
         .await;
-        assert_eq!(result.output(), Some(&"foreign_dependency".to_owned()));
+        assert_eq!(
+            result.output().map(|outcome| outcome.kind.as_str()),
+            Some("foreign_dependency")
+        );
+        assert_reconstructed(result.output().expect("output"));
         assert!(result.invocation_count() >= 2, "{result}");
     }
 
@@ -1871,7 +2071,11 @@ mod tests {
             let _a = a.after(&[&b]);
         })
         .await;
-        assert_eq!(result.output(), Some(&"cycle".to_owned()));
+        assert_eq!(
+            result.output().map(|outcome| outcome.kind.as_str()),
+            Some("cycle")
+        );
+        assert_reconstructed(result.output().expect("output"));
         assert!(result.invocation_count() >= 2, "{result}");
     }
 
@@ -1885,9 +2089,10 @@ mod tests {
         })
         .await;
         assert_eq!(
-            result.output(),
-            Some(&"unsupported_trigger_rule".to_owned())
+            result.output().map(|outcome| outcome.kind.as_str()),
+            Some("unsupported_trigger_rule")
         );
+        assert_reconstructed(result.output().expect("output"));
         assert!(result.invocation_count() >= 2, "{result}");
     }
 
@@ -2013,6 +2218,604 @@ mod tests {
 
         assert_eq!(SkipReason::TRIGGER_RULE, SkipReason::TriggerRule);
         assert_eq!(SkipReason::RUN_IF_PREDICATE, SkipReason::RunIfPredicate);
+    }
+
+    #[test]
+    fn kept_handle_mutations_after_close_leave_the_task_unchanged() {
+        let d = DagContext::test_context("1");
+        let a = d
+            .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+            .name("a");
+        let b = d
+            .step(|_deps, _ctx| async { Ok::<_, BoxError>(2_u32) })
+            .name("b");
+        d.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed = true;
+
+        let _a = a.handle().after(&[&b]).trigger_rule(TriggerRule::AllDone);
+        let state = d.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = state.tasks.first().expect("task a");
+        assert!(entry.ordering_deps.is_empty());
+        assert_eq!(entry.trigger_rule, None);
+        assert!(matches!(
+            state.failure,
+            Some(DagFailure::RegistrationClosed { .. })
+        ));
+    }
+
+    #[test]
+    fn kept_builder_mutations_after_close_leave_the_task_unchanged() {
+        let d = DagContext::test_context("1");
+        let builder = d
+            .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+            .name("a");
+        d.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed = true;
+
+        let builder = builder
+            .deps(&[])
+            .after(&[])
+            .trigger_rule(TriggerRule::AllDone)
+            .run_if(|_| true)
+            .retry_strategy(|_, _| crate::RetryDecision::Stop)
+            .retry_strategy_config(crate::builders::RetryStrategyConfig::builder().build())
+            .serdes(crate::JsonSerdes)
+            .semantics(crate::StepSemantics::AtLeastOnce)
+            .sub_type(OperationSubType::STEP)
+            .on_pause(|_| async { Ok::<_, BoxError>(()) });
+
+        let state = d.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = state.tasks.first().expect("task a");
+        assert!(entry.data_deps.is_empty());
+        assert!(entry.ordering_deps.is_empty());
+        assert_eq!(entry.trigger_rule, None);
+        assert!(entry.run_if.is_none());
+        assert!(matches!(
+            state.failure,
+            Some(DagFailure::RegistrationClosed { .. })
+        ));
+        drop(state);
+
+        let config = builder
+            .config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(config.retry_strategy.is_none());
+        assert!(config.serdes.is_none());
+        assert!(config.semantics.is_none());
+        assert!(config.sub_type.is_none());
+        assert!(config.on_pause.is_none());
+    }
+
+    #[test]
+    fn late_handle_mutation_after_the_dag_ends_fails_the_execution() {
+        let mut d = DagContext::test_context("1");
+        let handle = d
+            .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+            .name("a")
+            .handle();
+        let _ = d.run_registration(|_| {});
+
+        let _ = handle.after(&[]);
+        let fatal = d.ctx.coordinator().fatal_error().expect("fatal error");
+        assert_eq!(fatal.error_type, "DagRegistrationClosedError");
+        assert!(fatal.error_message.contains('a'), "{fatal:?}");
+    }
+
+    #[test]
+    fn late_builder_mutation_after_the_dag_ends_fails_the_execution() {
+        let mut d = DagContext::test_context("1");
+        let builder = d
+            .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+            .name("a");
+        let _ = d.run_registration(|_| {});
+
+        let _ = builder.retry_strategy(|_, _| crate::RetryDecision::Stop);
+        let fatal = d.ctx.coordinator().fatal_error().expect("fatal error");
+        assert_eq!(fatal.error_type, "DagRegistrationClosedError");
+        assert!(fatal.error_message.contains('a'), "{fatal:?}");
+    }
+
+    #[test]
+    fn stored_task_starts_are_released_when_the_dag_ends() {
+        let weak = {
+            let captured = Arc::new(7_u32);
+            let weak = Arc::downgrade(&captured);
+            let mut d = DagContext::test_context("1");
+            let a = d
+                .step({
+                    let captured = Arc::clone(&captured);
+                    move |_deps, _ctx| {
+                        let _ = &captured;
+                        async { Ok::<_, BoxError>(1_u32) }
+                    }
+                })
+                .name("a");
+            let b_builder = d
+                .step({
+                    let a = a.handle();
+                    move |_deps, _ctx| {
+                        let _ = &a;
+                        async { Ok::<_, BoxError>(2_u32) }
+                    }
+                })
+                .name("b");
+            drop(captured);
+            let _ = d.run_registration(|_| {});
+            drop(a);
+            drop(b_builder);
+            drop(d);
+            weak
+        };
+        assert!(
+            weak.upgrade().is_none(),
+            "the callback's captured Arc is still alive"
+        );
+    }
+
+    struct Plain(u32);
+
+    struct PlainSerdes;
+
+    impl Serdes<Plain> for PlainSerdes {
+        fn serialize(
+            &self,
+            value: Plain,
+            _context: SerdesContext,
+        ) -> impl Future<Output = Result<String, BoxError>> + Send {
+            std::future::ready(Ok(value.0.to_string()))
+        }
+
+        fn deserialize(
+            &self,
+            wire: String,
+            _context: SerdesContext,
+        ) -> impl Future<Output = Result<Plain, BoxError>> + Send {
+            std::future::ready(wire.parse::<u32>().map(Plain).map_err(Into::into))
+        }
+    }
+
+    #[tokio::test]
+    async fn stored_step_start_uses_custom_serdes_without_serde_bounds() {
+        let result = LocalRunner::new()
+            .run(
+                |(): (), ctx: DurableContext| async move {
+                    let d = DagContext::new(ctx.clone(), test_config());
+                    let builder = d
+                        .step(|_deps, _ctx| async { Ok::<_, BoxError>(Plain(7)) })
+                        .serdes(PlainSerdes)
+                        .name("plain");
+                    let task_id = builder.handle().task_id().to_owned();
+                    let start = take_start(&d);
+                    let value = start
+                        .run(TaskStartContext {
+                            ctx: ctx.clone(),
+                            task_id,
+                            name: "plain".to_owned(),
+                            deps: Deps::default(),
+                        })
+                        .await?;
+                    let plain = value
+                        .downcast::<Plain>()
+                        .map_err(|_| "unexpected result type")?;
+                    Ok::<_, BoxError>(plain.0)
+                },
+                (),
+            )
+            .await
+            .expect("runner");
+        assert!(result.is_success(), "{result:?}");
+        assert_eq!(result.output(), Some(&7));
+        let op = result.operation("plain").expect("step record");
+        assert!(op.succeeded(), "{op:?}");
+        assert_eq!(op.result(), Some("7"));
+    }
+
+    #[tokio::test]
+    async fn stored_step_start_applies_retry_and_subtype() {
+        let result = LocalRunner::new()
+            .run(
+                |(): (), ctx: DurableContext| async move {
+                    let d = DagContext::new(ctx.clone(), test_config());
+                    let builder = d
+                        .step(|_deps, step_ctx| async move {
+                            if step_ctx.attempt() == 1 {
+                                return Err::<u32, BoxError>("down".into());
+                            }
+                            Ok(step_ctx.attempt())
+                        })
+                        .name("r")
+                        .retry_strategy(|_err, _attempt| {
+                            crate::RetryDecision::retry(Duration::from_secs(1))
+                        })
+                        .sub_type(OperationSubType::new("Payment").expect("valid subtype"));
+                    let task_id = builder.handle().task_id().to_owned();
+                    let start = take_start(&d);
+                    let value = start
+                        .run(TaskStartContext {
+                            ctx: ctx.clone(),
+                            task_id,
+                            name: "r".to_owned(),
+                            deps: Deps::default(),
+                        })
+                        .await?;
+                    let value = value
+                        .downcast::<u32>()
+                        .map_err(|_| "unexpected result type")?;
+                    Ok::<_, BoxError>(*value)
+                },
+                (),
+            )
+            .await
+            .expect("runner");
+        assert!(result.is_success(), "{result:?}");
+        assert_eq!(result.output(), Some(&2));
+        let op = result.operation("r").expect("step record");
+        assert_eq!(op.sub_type(), Some("Payment"));
+        match op.details() {
+            crate::test_util::TestOperationDetails::Step(step) => assert_eq!(step.attempt(), 1),
+            _ => assert_eq!(op.kind(), crate::OperationKind::Step),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stored_step_start_applies_native_semantics() {
+        let elapsed = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&elapsed);
+        let result = LocalRunner::new()
+            .checkpoint_latency(Duration::from_millis(300))
+            .run(
+                move |(): (), ctx: DurableContext| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        let d = DagContext::new(ctx.clone(), test_config());
+                        let builder = d
+                            .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+                            .name("s")
+                            .semantics(crate::StepSemantics::AtLeastOnce);
+                        let task_id = builder.handle().task_id().to_owned();
+                        let start = take_start(&d);
+                        let begin = tokio::time::Instant::now();
+                        let value = start
+                            .run(TaskStartContext {
+                                ctx: ctx.clone(),
+                                task_id,
+                                name: "s".to_owned(),
+                                deps: Deps::default(),
+                            })
+                            .await?;
+                        let value = value
+                            .downcast::<u32>()
+                            .map_err(|_| "unexpected result type")?;
+                        *seen.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some(begin.elapsed());
+                        Ok::<_, BoxError>(*value)
+                    }
+                },
+                (),
+            )
+            .await
+            .expect("runner");
+        assert!(result.is_success(), "{result:?}");
+        assert_eq!(
+            *elapsed.lock().unwrap_or_else(PoisonError::into_inner),
+            Some(Duration::from_millis(600))
+        );
+    }
+
+    #[tokio::test]
+    async fn stored_step_start_runs_the_pause_hook() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls = Arc::clone(&calls);
+        let mut run = LocalRunner::new().run(
+            move |(): (), ctx: DurableContext| {
+                let calls = Arc::clone(&hook_calls);
+                async move {
+                    let d = DagContext::new(ctx.clone(), test_config());
+                    let builder = d
+                        .step(|_deps, step_ctx| async move {
+                            if step_ctx.attempt() == 1 {
+                                return Err::<u32, BoxError>("down".into());
+                            }
+                            Ok(step_ctx.attempt())
+                        })
+                        .name("p")
+                        .retry_strategy(|_err, attempt| {
+                            crate::RetryDecision::retry(Duration::from_secs(1))
+                                .with_pause(attempt == 1)
+                        })
+                        .on_pause(move |_info| {
+                            let calls = Arc::clone(&calls);
+                            async move {
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                Ok(())
+                            }
+                        });
+                    let task_id = builder.handle().task_id().to_owned();
+                    let start = take_start(&d);
+                    let value = start
+                        .run(TaskStartContext {
+                            ctx: ctx.clone(),
+                            task_id,
+                            name: "p".to_owned(),
+                            deps: Deps::default(),
+                        })
+                        .await?;
+                    let value = value
+                        .downcast::<u32>()
+                        .map_err(|_| "unexpected result type")?;
+                    Ok::<_, BoxError>(*value)
+                }
+            },
+            (),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut run)
+                .await
+                .is_err(),
+            "the paused run does not finish"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the hook ran once");
+
+        run.resume().await.expect("resume");
+        let result = run.await.expect("runner");
+        assert!(result.is_success(), "{result:?}");
+        assert_eq!(result.output(), Some(&2));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the hook does not run on replay"
+        );
+    }
+
+    #[tokio::test]
+    async fn acyclic_chain_and_diamond_reach_not_implemented() {
+        let result = LocalRunner::new()
+            .run(
+                |(): (), ctx: DurableContext| async move {
+                    let err = ctx
+                        .dag(|d| {
+                            let a = d
+                                .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+                                .name("a");
+                            let b = d
+                                .step(|_deps, _ctx| async { Ok::<_, BoxError>(2_u32) })
+                                .name("b")
+                                .deps(&[&a]);
+                            let c = d
+                                .step(|_deps, _ctx| async { Ok::<_, BoxError>(3_u32) })
+                                .name("c")
+                                .after(&[&a]);
+                            let _d = d
+                                .step(|_deps, _ctx| async { Ok::<_, BoxError>(4_u32) })
+                                .name("d")
+                                .deps(&[&b])
+                                .after(&[&c]);
+                        })
+                        .name("d")
+                        .await
+                        .expect_err("no task runs yet");
+                    let message = format!("{err:#}");
+                    ctx.wait(Duration::from_secs(1)).name("tail").await?;
+                    Ok::<_, BoxError>(message)
+                },
+                (),
+            )
+            .await
+            .expect("runner");
+        let message = result.output().expect("output");
+        assert!(message.contains("not implemented"), "{message}");
+        assert!(!message.contains("cycle"), "{message}");
+        assert!(result.invocation_count() >= 2, "{result}");
+    }
+
+    #[test]
+    fn pre_name_dependencies_are_buffered_and_validated() {
+        let mut d = DagContext::test_context("1");
+        let a = d
+            .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+            .name("a");
+        let _b = d
+            .step(|_deps, _ctx| async { Ok::<_, BoxError>(2_u32) })
+            .deps(&[&a])
+            .after(&[&a])
+            .trigger_rule(TriggerRule::AllSuccess)
+            .name("b");
+        let state = d.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = state.tasks.get(1).expect("task b");
+        assert_eq!(entry.data_deps.len(), 1);
+        assert_eq!(entry.ordering_deps.len(), 1);
+        assert_eq!(entry.trigger_rule, Some(TriggerRule::AllSuccess));
+        drop(state);
+        let err = d.run_registration(|_| {}).expect_err("no task runs yet");
+        assert!(format!("{err:#}").contains("not implemented"), "{err:#}");
+    }
+
+    #[test]
+    fn pre_name_foreign_dependencies_are_rejected() {
+        for data in [true, false] {
+            let other = DagContext::test_context("2");
+            let foreign = other
+                .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+                .name("foreign")
+                .handle();
+            let mut d = DagContext::test_context("1");
+            let _local = d
+                .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+                .name("local");
+            let builder = d.step(|_deps, _ctx| async { Ok::<_, BoxError>(2_u32) });
+            let _ = if data {
+                builder.deps(&[&foreign]).name("x")
+            } else {
+                builder.after(&[&foreign]).name("x")
+            };
+            let err = d.run_registration(|_| {}).expect_err("foreign dependency");
+            let kind = err
+                .downcast_ref::<OperationError>()
+                .map(OperationError::kind)
+                .expect("operation error");
+            assert!(
+                matches!(kind, OperationErrorKind::DagForeignDependency(_)),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pre_name_dependency_cycles_are_rejected() {
+        for data in [true, false] {
+            let mut d = DagContext::test_context("1");
+            let a = d
+                .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+                .name("a");
+            let builder = d.step(|_deps, _ctx| async { Ok::<_, BoxError>(2_u32) });
+            let b = if data {
+                builder.deps(&[&a]).name("b")
+            } else {
+                builder.after(&[&a]).name("b")
+            };
+            let _a = a.after(&[&b]);
+            let err = d.run_registration(|_| {}).expect_err("cycle");
+            let kind = err
+                .downcast_ref::<OperationError>()
+                .map(OperationError::kind)
+                .expect("operation error");
+            assert!(matches!(kind, OperationErrorKind::DagCycle(_)), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn pre_name_trigger_rule_is_applied() {
+        let mut d = DagContext::test_context("1");
+        let _ = d
+            .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+            .trigger_rule(TriggerRule::AllDone)
+            .name("a");
+        let err = d
+            .run_registration(|_| {})
+            .expect_err("unsupported trigger rule");
+        let kind = err
+            .downcast_ref::<OperationError>()
+            .map(OperationError::kind)
+            .expect("operation error");
+        assert!(
+            matches!(kind, OperationErrorKind::DagInvalidTriggerRule(_)),
+            "{kind:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_observes_one_kind_and_one_register_call() {
+        let (result, observed) = observe_dag(step("bad-name")).await;
+        assert_eq!(
+            result.output().map(|outcome| outcome.kind.as_str()),
+            Some("invalid_task_name")
+        );
+        assert!(result.invocation_count() >= 2, "{result}");
+        assert_eq!(observed.register_calls, 1, "{observed:?}");
+        assert!(observed.outcomes.len() >= 2, "{observed:?}");
+        assert!(
+            observed
+                .outcomes
+                .iter()
+                .all(|outcome| outcome.kind == "invalid_task_name"),
+            "{observed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_name_after_dag_returns_fails_the_execution() {
+        let slot: Arc<Mutex<Option<DagContext>>> = Arc::new(Mutex::new(None));
+        let stored = Arc::clone(&slot);
+        let result = LocalRunner::new()
+            .run(
+                move |(): (), ctx: DurableContext| {
+                    let stored = Arc::clone(&stored);
+                    async move {
+                        let register_slot = Arc::clone(&stored);
+                        let _ = ctx
+                            .dag(move |d| {
+                                *register_slot.lock().unwrap_or_else(PoisonError::into_inner) =
+                                    Some(d.clone());
+                            })
+                            .name("d")
+                            .await;
+                        let late = stored
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone()
+                            .expect("stored clone");
+                        let _ = late
+                            .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+                            .name("late");
+                        ctx.wait(Duration::from_secs(1)).name("tail").await?;
+                        Ok::<_, BoxError>(())
+                    }
+                },
+                (),
+            )
+            .await
+            .expect("runner");
+        assert!(result.is_failure(), "{result:?}");
+        assert_eq!(
+            result.error_type(),
+            Some("DagRegistrationClosedError"),
+            "{result:?}"
+        );
+        assert!(
+            result.error_message().unwrap_or_default().contains("late"),
+            "{result:?}"
+        );
+        // The fatal error ends the execution on the first invocation. The
+        // next test reaches a late call on a replayed invocation.
+        assert_eq!(result.invocation_count(), 1, "{result}");
+    }
+
+    #[tokio::test]
+    async fn late_name_on_a_replayed_invocation_fails_the_execution() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let result = LocalRunner::new()
+            .run(
+                move |(): (), ctx: DurableContext| {
+                    let calls = Arc::clone(&handler_calls);
+                    async move {
+                        let mut d = DagContext::new(ctx.clone(), test_config());
+                        let _ = d.run_registration(|_| {});
+                        let stored = d.clone();
+                        let invocation = calls.fetch_add(1, Ordering::SeqCst);
+                        ctx.wait(Duration::from_secs(1)).name("tail").await?;
+                        if invocation > 0 {
+                            let _ = stored
+                                .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+                                .name("late");
+                        }
+                        Ok::<_, BoxError>(())
+                    }
+                },
+                (),
+            )
+            .await
+            .expect("runner");
+        assert!(result.is_failure(), "{result:?}");
+        assert_eq!(
+            result.error_type(),
+            Some("DagRegistrationClosedError"),
+            "{result:?}"
+        );
+        assert!(
+            result.error_message().unwrap_or_default().contains("late"),
+            "{result:?}"
+        );
+        assert!(result.invocation_count() >= 2, "{result}");
     }
 
     #[test]

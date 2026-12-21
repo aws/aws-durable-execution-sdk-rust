@@ -1147,10 +1147,6 @@ impl DurableContext {
     /// A child context, map or parallel created under `id` has its own
     /// counter that starts at `id`. That namespace does not inherit the
     /// replay state of this claim. It starts with the counter rule.
-    #[cfg_attr(
-        not(all(test, feature = "test-util")),
-        expect(dead_code, reason = "the first caller outside tests is a later task")
-    )]
     pub(crate) fn claim_explicit_operation_id(
         &self,
         method: &'static str,
