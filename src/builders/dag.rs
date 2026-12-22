@@ -528,7 +528,7 @@ struct DagState {
     closed: bool,
     tasks: Vec<TaskEntry>,
     by_name: HashMap<String, usize>,
-    failures: Vec<DagFailure>,
+    failure: Option<DagFailure>,
 }
 
 #[derive(Debug, Clone)]
@@ -566,8 +566,11 @@ impl DagFailure {
     }
 }
 
+/// Keeps the first registration failure. The awaited DAG reports only that one.
 fn record_failure(state: &mut DagState, failure: DagFailure) {
-    state.failures.push(failure);
+    if state.failure.is_none() {
+        state.failure = Some(failure);
+    }
 }
 
 /// Validates a task name against spec 4.1.
@@ -824,14 +827,14 @@ impl DagContext {
         F: FnOnce(&mut DagContext) + Send + 'static,
     {
         register(self);
-        let (failures, tasks, by_name) = {
+        let (failure, tasks, by_name) = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.closed = true;
             Self::validate_locked(&mut state);
             // A callback can capture a handle, which keeps this state
             // alive. Move the stored starts out so that cycle ends here.
             (
-                std::mem::take(&mut state.failures),
+                state.failure.take(),
                 std::mem::take(&mut state.tasks),
                 std::mem::take(&mut state.by_name),
             )
@@ -840,7 +843,7 @@ impl DagContext {
         // destructor can call a handle method, which takes the lock.
         drop(tasks);
         drop(by_name);
-        if let Some(failure) = failures.into_iter().next() {
+        if let Some(failure) = failure {
             return Err(Box::new(failure.operation_error()));
         }
         Err(Box::new(DagNotImplemented))
@@ -848,7 +851,7 @@ impl DagContext {
 
     fn validate_locked(state: &mut DagState) {
         if has_cycle(state) {
-            state.failures.push(DagFailure::Cycle);
+            record_failure(state, DagFailure::Cycle);
         }
     }
 
@@ -1011,7 +1014,6 @@ fn dag_error_from_child(err: OperationError) -> OperationError {
         "DagDuplicateTaskError" => OperationErrorKind::DagDuplicateTask(detail),
         "DagForeignDependencyError" => OperationErrorKind::DagForeignDependency(detail),
         "DagCycleError" => OperationErrorKind::DagCycle(detail),
-        "DagRegistrationClosedError" => OperationErrorKind::DagRegistrationClosed(detail),
         _ => return err,
     };
     let mut reconstructed = OperationError::from_kind(kind).with_wire(wire);
@@ -1542,7 +1544,6 @@ mod tests {
             OperationErrorKind::DagDuplicateTask(_) => "duplicate_task".to_owned(),
             OperationErrorKind::DagForeignDependency(_) => "foreign_dependency".to_owned(),
             OperationErrorKind::DagCycle(_) => "cycle".to_owned(),
-            OperationErrorKind::DagRegistrationClosed(_) => "registration_closed".to_owned(),
             other => format!("other:{other}"),
         }
     }
@@ -1709,7 +1710,7 @@ mod tests {
         let state = d.state.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(state.tasks.is_empty());
         assert!(state.by_name.is_empty());
-        assert!(state.failures.is_empty());
+        assert!(state.failure.is_none());
     }
 
     #[tokio::test]
@@ -1755,7 +1756,6 @@ mod tests {
             ("DagDuplicateTaskError", "duplicate_task"),
             ("DagForeignDependencyError", "foreign_dependency"),
             ("DagCycleError", "cycle"),
-            ("DagRegistrationClosedError", "registration_closed"),
         ];
         for (wire_type, expected) in rows {
             let wire = crate::WireError::new(Some(wire_type), Some("detail"));
@@ -1991,7 +1991,7 @@ mod tests {
         let entry = state.tasks.first().expect("task a");
         assert!(entry.ordering_deps.is_empty());
         assert!(entry.run_if.is_none());
-        assert!(state.failures.is_empty());
+        assert!(state.failure.is_none());
     }
 
     #[test]
@@ -2021,7 +2021,7 @@ mod tests {
         assert!(entry.data_deps.is_empty());
         assert!(entry.ordering_deps.is_empty());
         assert!(entry.run_if.is_none());
-        assert!(state.failures.is_empty());
+        assert!(state.failure.is_none());
         drop(state);
 
         let config = builder
@@ -2046,7 +2046,7 @@ mod tests {
 
         let _ = handle.after(&[]);
         let state = d.state.lock().unwrap_or_else(PoisonError::into_inner);
-        assert!(state.failures.is_empty());
+        assert!(state.failure.is_none());
         drop(state);
         assert!(d.ctx.coordinator().fatal_error().is_none());
     }
@@ -2063,7 +2063,7 @@ mod tests {
             .retry_strategy(|_, _| crate::RetryDecision::Stop)
             .serdes(crate::JsonSerdes);
         let state = d.state.lock().unwrap_or_else(PoisonError::into_inner);
-        assert!(state.failures.is_empty());
+        assert!(state.failure.is_none());
         drop(state);
         assert!(d.ctx.coordinator().fatal_error().is_none());
         let config = builder
@@ -2088,20 +2088,20 @@ mod tests {
             .on_pause(|_| async { Ok::<_, BoxError>(()) })
             .serdes(crate::JsonSerdes);
         let state = d.state.lock().unwrap_or_else(PoisonError::into_inner);
-        assert!(state.failures.is_empty());
+        assert!(state.failure.is_none());
         drop(state);
         assert!(d.ctx.coordinator().fatal_error().is_none());
 
         let late = builder.name("late");
         assert_eq!(late.handle().index, usize::MAX);
         let state = d.state.lock().unwrap_or_else(PoisonError::into_inner);
-        assert!(state.failures.is_empty());
+        assert!(state.failure.is_none());
     }
 
     #[test]
-    fn registration_continues_and_collects_errors_after_an_invalid_call() {
+    fn registration_continues_and_keeps_the_first_error() {
         let mut d = DagContext::test_context("1");
-        let _err = d
+        let err = d
             .run_registration(|d| {
                 let _ = d
                     .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
@@ -2116,37 +2116,20 @@ mod tests {
                 let state = d.state.lock().unwrap_or_else(PoisonError::into_inner);
                 assert_eq!(state.tasks.len(), 1);
                 assert!(state.by_name.contains_key("ok"));
-                assert_eq!(state.failures.len(), 2, "{:?}", state.failures);
                 assert!(matches!(
-                    state.failures.first(),
+                    state.failure,
                     Some(DagFailure::InvalidTaskName { .. })
-                ));
-                assert!(matches!(
-                    state.failures.get(1),
-                    Some(DagFailure::DuplicateTask { .. })
                 ));
             })
             .expect_err("registration fails");
-    }
-
-    #[test]
-    fn cycle_detection_runs_when_another_registration_error_exists() {
-        let d = DagContext::test_context("1");
-        let a = d
-            .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
-            .name("a");
-        let b = d
-            .step(|_deps, _ctx| async { Ok::<_, BoxError>(2_u32) })
-            .name("b")
-            .after(&[&a]);
-        let _a = a.after(&[&b]);
-        let mut state = d.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.failures.push(DagFailure::InvalidTaskName {
-            name: "bad-name".to_owned(),
-        });
-
-        DagContext::validate_locked(&mut state);
-        assert!(matches!(state.failures.last(), Some(DagFailure::Cycle)));
+        let kind = err
+            .downcast_ref::<OperationError>()
+            .map(OperationError::kind)
+            .expect("operation error");
+        assert!(
+            matches!(kind, OperationErrorKind::DagInvalidTaskName(_)),
+            "{kind:?}"
+        );
     }
 
     /// A captured value whose destructor calls a handle method.
@@ -2511,6 +2494,41 @@ mod tests {
     }
 
     #[test]
+    fn named_dependency_lists_with_a_foreign_handle_add_nothing() {
+        for data in [true, false] {
+            let other = DagContext::test_context("2");
+            let foreign = other
+                .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+                .name("foreign")
+                .handle();
+            let d = DagContext::test_context("1");
+            let a = d
+                .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+                .name("a");
+            let b = d
+                .step(|_deps, _ctx| async { Ok::<_, BoxError>(2_u32) })
+                .name("b");
+            let _ = if data {
+                b.deps(&[&a, &foreign])
+            } else {
+                b.after(&[&a, &foreign])
+            };
+            let state = d.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = state
+                .by_name
+                .get("b")
+                .and_then(|index| state.tasks.get(*index))
+                .expect("task b");
+            assert!(entry.data_deps.is_empty(), "data deps were added");
+            assert!(entry.ordering_deps.is_empty(), "ordering deps were added");
+            assert!(matches!(
+                state.failure,
+                Some(DagFailure::ForeignDependency { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn pre_name_foreign_dependencies_are_rejected() {
         for data in [true, false] {
             let other = DagContext::test_context("2");
@@ -2528,6 +2546,11 @@ mod tests {
             } else {
                 builder.after(&[&foreign]).name("x")
             };
+            {
+                let state = d.state.lock().unwrap_or_else(PoisonError::into_inner);
+                assert_eq!(state.tasks.len(), 1, "only `local` is registered");
+                assert!(state.by_name.contains_key("local"));
+            }
             let err = d.run_registration(|_| {}).expect_err("foreign dependency");
             let kind = err
                 .downcast_ref::<OperationError>()

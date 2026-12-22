@@ -847,8 +847,7 @@ impl OperationError {
             OperationErrorKind::DagInvalidTaskName(_)
             | OperationErrorKind::DagDuplicateTask(_)
             | OperationErrorKind::DagForeignDependency(_)
-            | OperationErrorKind::DagCycle(_)
-            | OperationErrorKind::DagRegistrationClosed(_) => "dag",
+            | OperationErrorKind::DagCycle(_) => "dag",
         }
     }
 }
@@ -883,8 +882,7 @@ impl Error for OperationError {
             OperationErrorKind::DagInvalidTaskName(e)
             | OperationErrorKind::DagDuplicateTask(e)
             | OperationErrorKind::DagForeignDependency(e)
-            | OperationErrorKind::DagCycle(e)
-            | OperationErrorKind::DagRegistrationClosed(e) => Some(e),
+            | OperationErrorKind::DagCycle(e) => Some(e),
         }
     }
 }
@@ -935,9 +933,6 @@ pub enum OperationErrorKind {
     /// The DAG's dependency graph contains a cycle.
     /// Experimental: this variant may change or be removed in a future release.
     DagCycle(DagError),
-    /// A task method was called on a DAG context after registration closed.
-    /// Experimental: this variant may change or be removed in a future release.
-    DagRegistrationClosed(DagError),
 }
 
 impl OperationErrorKind {
@@ -957,7 +952,6 @@ impl OperationErrorKind {
             Self::DagDuplicateTask(_) => "DagDuplicateTaskError",
             Self::DagForeignDependency(_) => "DagForeignDependencyError",
             Self::DagCycle(_) => "DagCycleError",
-            Self::DagRegistrationClosed(_) => "DagRegistrationClosedError",
         }
     }
 }
@@ -977,7 +971,6 @@ impl fmt::Display for OperationErrorKind {
             Self::DagDuplicateTask(e) => write!(f, "dag_duplicate_task: {e}"),
             Self::DagForeignDependency(e) => write!(f, "dag_foreign_dependency: {e}"),
             Self::DagCycle(e) => write!(f, "dag_cycle: {e}"),
-            Self::DagRegistrationClosed(e) => write!(f, "dag_registration_closed: {e}"),
         }
     }
 }
