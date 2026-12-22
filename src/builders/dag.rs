@@ -67,7 +67,13 @@ static NEXT_DAG_TOKEN: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum SkipReason {
-    /// The task's trigger rule was not met.
+    /// The task's trigger rule was not met, and at least one upstream task
+    /// failed or was skipped with this reason.
+    ///
+    /// Experimental: this variant may change or be removed in a future release.
+    UpstreamFailed,
+    /// The task's trigger rule was not met, and no upstream task failed or
+    /// was skipped with [`SkipReason::UpstreamFailed`].
     ///
     /// Experimental: this variant may change or be removed in a future release.
     TriggerRule,
@@ -78,6 +84,10 @@ pub enum SkipReason {
 }
 
 impl SkipReason {
+    /// [`SkipReason::UpstreamFailed`].
+    ///
+    /// Experimental: this constant may change or be removed in a future release.
+    pub const UPSTREAM_FAILED: Self = Self::UpstreamFailed;
     /// [`SkipReason::TriggerRule`].
     ///
     /// Experimental: this constant may change or be removed in a future release.
@@ -1937,6 +1947,14 @@ mod tests {
         assert_eq!(d.get(&handle).expect("value"), 7);
         d.insert_skipped("1-DAG_NODE_T_a".to_owned(), SkipReason::TriggerRule);
         assert!(matches!(d.get(&handle), Err(DepsError::TaskSkipped { .. })));
+        d.insert_skipped("1-DAG_NODE_T_a".to_owned(), SkipReason::UpstreamFailed);
+        assert!(matches!(
+            d.get(&handle),
+            Err(DepsError::TaskSkipped {
+                reason: SkipReason::UpstreamFailed,
+                ..
+            })
+        ));
         d.insert_failure("1-DAG_NODE_T_a".to_owned(), "boom".to_owned());
         assert!(matches!(d.get(&handle), Err(DepsError::TaskFailed { .. })));
     }
@@ -1967,6 +1985,7 @@ mod tests {
 
     #[test]
     fn skip_reason_surface_is_usable() {
+        assert_eq!(SkipReason::UPSTREAM_FAILED, SkipReason::UpstreamFailed);
         assert_eq!(SkipReason::TRIGGER_RULE, SkipReason::TriggerRule);
         assert_eq!(SkipReason::RUN_IF_PREDICATE, SkipReason::RunIfPredicate);
     }
