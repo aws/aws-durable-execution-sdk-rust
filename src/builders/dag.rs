@@ -2120,6 +2120,17 @@ mod tests {
                     state.failure,
                     Some(DagFailure::InvalidTaskName { .. })
                 ));
+                drop(state);
+
+                // A later cycle does not replace the first failure.
+                let a = d
+                    .step(|_deps, _ctx| async { Ok::<_, BoxError>(4_u32) })
+                    .name("a");
+                let b = d
+                    .step(|_deps, _ctx| async { Ok::<_, BoxError>(5_u32) })
+                    .name("b")
+                    .after(&[&a]);
+                let _a = a.after(&[&b]);
             })
             .expect_err("registration fails");
         let kind = err
