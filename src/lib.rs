@@ -158,7 +158,7 @@ pub use self::client::{
 pub use self::context::{DurableContext, StepContext};
 pub use self::error::{
     CallbackError, CallbackErrorKind, ChildContextError, ChildContextErrorKind, CombinatorError,
-    CombinatorErrorKind, InvokeError, InvokeErrorKind, JoinFailed, MaxChecksExceeded,
+    CombinatorErrorKind, DagError, InvokeError, InvokeErrorKind, JoinFailed, MaxChecksExceeded,
     NonDeterministicExecutionError, NonDeterministicExecutionErrorKind, OperationError,
     OperationErrorKind, OperationMismatch, ReplayedFailure, StepError, StepErrorKind, TypedError,
     UnexpectedStatus, UnrecognizedStatus, WaitError, WaitErrorKind, WaitForConditionError,
