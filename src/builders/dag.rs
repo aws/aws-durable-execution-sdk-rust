@@ -44,10 +44,11 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
+use crate::coordinator::InvocationCoordinator;
 use crate::engine::OperationId;
 use crate::error::{DagError, OperationError, OperationErrorKind};
 use crate::serdes::{Serdes, SerdesContext};
@@ -158,7 +159,7 @@ pub struct Deps {
 
 #[derive(Clone)]
 enum DepsValue {
-    Succeeded(Arc<dyn Any + Send + Sync>),
+    Succeeded(Arc<Mutex<TaskValue>>),
     Failed(String),
     Skipped(SkipReason),
 }
@@ -185,15 +186,15 @@ impl Deps {
     /// result, and [`DepsError::TaskSkipped`] when it was skipped.
     pub fn get<T: Clone + 'static>(&self, handle: &TaskHandle<T>) -> Result<T, DepsError> {
         match self.values.get(handle.task_id()) {
-            Some(DepsValue::Succeeded(value)) => {
-                value
-                    .downcast_ref::<T>()
-                    .cloned()
-                    .ok_or_else(|| DepsError::TaskFailed {
-                        task: handle.name().to_owned(),
-                        source: "dependency result has an unexpected type".into(),
-                    })
-            }
+            Some(DepsValue::Succeeded(value)) => value
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .downcast_ref::<T>()
+                .cloned()
+                .ok_or_else(|| DepsError::TaskFailed {
+                    task: handle.name().to_owned(),
+                    source: "dependency result has an unexpected type".into(),
+                }),
             Some(DepsValue::Failed(message)) => Err(DepsError::TaskFailed {
                 task: handle.name().to_owned(),
                 source: message.clone().into(),
@@ -210,6 +211,9 @@ impl Deps {
     }
 
     /// Records a successful dependency value (internal).
+    ///
+    /// `value` is the result a task start returns. It needs only `Send`,
+    /// because `get` reads it behind a lock.
     #[cfg_attr(
         not(all(test, feature = "test-util")),
         expect(
@@ -217,12 +221,9 @@ impl Deps {
             reason = "the DAG scheduler records dependency values in a later task"
         )
     )]
-    pub(crate) fn insert<T>(&mut self, task_id: String, value: T)
-    where
-        T: Send + Sync + 'static,
-    {
+    pub(crate) fn insert(&mut self, task_id: String, value: TaskValue) {
         self.values
-            .insert(task_id, DepsValue::Succeeded(Arc::new(value)));
+            .insert(task_id, DepsValue::Succeeded(Arc::new(Mutex::new(value))));
     }
 
     /// Records a failed dependency (internal).
@@ -382,8 +383,8 @@ impl<T> TaskHandle<T> {
     /// Adds ordering dependencies.
     ///
     /// Ordering dependencies do not add values to resolved [`Deps`]. After
-    /// registration closes, the task stays unchanged and the call records
-    /// nothing.
+    /// registration closes, the task stays unchanged and the call fails the
+    /// execution with a `DagRegistrationClosedError` that names the task.
     ///
     /// Experimental: this method may change or be removed in a future release.
     pub fn after(self, deps: &[&dyn AnyTaskHandle]) -> Self {
@@ -399,6 +400,7 @@ impl<T> TaskHandle<T> {
     fn add_data_dep_refs(&self, refs: &[TaskHandleRef]) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
+            fail_late_call(state, &self.name);
             return;
         }
         if let Some(dep) = refs.iter().find(|dep| !self.is_known_task(&state, dep)) {
@@ -420,6 +422,7 @@ impl<T> TaskHandle<T> {
         let refs: Vec<TaskHandleRef> = deps.iter().map(|d| TaskHandleRef::of(*d)).collect();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
+            fail_late_call(state, &self.name);
             return;
         }
         if let Some(dep) = refs.iter().find(|dep| !self.is_known_task(&state, dep)) {
@@ -440,11 +443,17 @@ impl<T> TaskHandle<T> {
     fn set_run_if(&self, run_if: RunIf) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
+            fail_late_call(state, &self.name);
             return;
         }
-        if let Some(entry) = state.tasks.get_mut(self.index) {
-            entry.run_if = Some(run_if);
-        }
+        let old = match state.tasks.get_mut(self.index) {
+            Some(entry) => entry.run_if.replace(run_if),
+            None => Some(run_if),
+        };
+        // A captured value's destructor can call a handle method, which
+        // takes the lock. So drop the old predicate after the lock.
+        drop(state);
+        drop(old);
     }
 
     fn is_known_task(&self, state: &DagState, dep: &TaskHandleRef) -> bool {
@@ -533,12 +542,26 @@ struct TaskEntry {
     start: TaskStart,
 }
 
-#[derive(Default)]
 struct DagState {
     closed: bool,
     tasks: Vec<TaskEntry>,
     by_name: HashMap<String, usize>,
     failure: Option<DagFailure>,
+    /// Fails the execution for a task method called after registration
+    /// closed.
+    coordinator: Arc<InvocationCoordinator>,
+}
+
+impl DagState {
+    fn new(coordinator: Arc<InvocationCoordinator>) -> Self {
+        Self {
+            closed: false,
+            tasks: Vec::new(),
+            by_name: HashMap::new(),
+            failure: None,
+            coordinator,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -583,6 +606,26 @@ fn record_failure(state: &mut DagState, failure: DagFailure) {
     }
 }
 
+/// The error type of the execution failure that a late task method records.
+const DAG_REGISTRATION_CLOSED_ERROR: &str = "DagRegistrationClosedError";
+
+/// Fails the execution for a task method called after registration closed.
+///
+/// Rust task methods return no error. So a late call fails the execution,
+/// as an operation on an outer context does. The lock is released before the
+/// fatal record.
+fn fail_late_call(state: MutexGuard<'_, DagState>, task: &str) {
+    let coordinator = Arc::clone(&state.coordinator);
+    drop(state);
+    coordinator.record_fatal(
+        DAG_REGISTRATION_CLOSED_ERROR.to_owned(),
+        format!(
+            "task {task:?} was called after the DAG registration closed; call task methods \
+             only inside register"
+        ),
+    );
+}
+
 /// Validates a task name against spec 4.1.
 fn validate_task_name(name: &str) -> bool {
     !name.is_empty()
@@ -618,6 +661,7 @@ pub(crate) fn task<T>(
 ) -> TaskHandle<T> {
     let mut state = d.state.lock().unwrap_or_else(PoisonError::into_inner);
     if state.closed {
+        fail_late_call(state, &name);
         return unregistered_handle(d, name);
     }
     if !validate_task_name(&name) {
@@ -647,6 +691,10 @@ pub(crate) fn task<T>(
                 dependency: dep.name.clone(),
             },
         );
+        // A captured value's destructor can call a handle method, which
+        // takes the lock. So drop the rejected predicate after the lock.
+        drop(state);
+        drop(run_if);
         return unregistered_handle(d, name);
     }
 
@@ -737,11 +785,11 @@ pub struct DagResult {
 /// clone of this context shares the registration state.
 ///
 /// Do not keep the DAG context after `register` returns. A task method called
-/// after that records nothing. Rust task methods return no error. `.name(...)`
-/// returns a builder whose handle the scheduler never sees.
+/// after that fails the execution with a `DagRegistrationClosedError` that
+/// names the task.
 ///
-/// Do not catch errors from DAG task methods inside `register`. A caught
-/// registration error leaves the DAG in a state the SDK does not check.
+/// Task methods return no error. An invalid task call adds no task and
+/// records the first failure. The awaited DAG returns that failure.
 ///
 /// Inside `register` and inside a task, use only this context and the context
 /// the task receives. An operation on an outer context fails the execution
@@ -782,7 +830,7 @@ impl DagContext {
     fn new(ctx: DurableContext, config: DagRunConfig) -> Self {
         let dag_id = ctx.prefix().to_owned();
         Self {
-            state: Arc::new(Mutex::new(DagState::default())),
+            state: Arc::new(Mutex::new(DagState::new(Arc::clone(ctx.coordinator())))),
             token: NEXT_DAG_TOKEN.fetch_add(1, Ordering::Relaxed),
             dag_id,
             ctx,
@@ -836,24 +884,11 @@ impl DagContext {
     where
         F: FnOnce(&mut DagContext) + Send + 'static,
     {
-        register(self);
-        let (failure, tasks, by_name) = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.closed = true;
-            Self::validate_locked(&mut state);
-            // A callback can capture a handle, which keeps this state
-            // alive. Move the stored starts out so that cycle ends here.
-            (
-                state.failure.take(),
-                std::mem::take(&mut state.tasks),
-                std::mem::take(&mut state.by_name),
-            )
+        let guard = CloseRegistration {
+            state: Some(Arc::clone(&self.state)),
         };
-        // Drop the starts after the lock is released: a captured value's
-        // destructor can call a handle method, which takes the lock.
-        drop(tasks);
-        drop(by_name);
-        if let Some(failure) = failure {
+        register(self);
+        if let Some(failure) = guard.close() {
             return Err(Box::new(failure.operation_error()));
         }
         Err(Box::new(DagNotImplemented))
@@ -870,7 +905,7 @@ impl DagContext {
     fn test_context(dag_id: &str) -> Self {
         let ctx = DurableContext::test_context();
         Self {
-            state: Arc::new(Mutex::new(DagState::default())),
+            state: Arc::new(Mutex::new(DagState::new(Arc::clone(ctx.coordinator())))),
             token: NEXT_DAG_TOKEN.fetch_add(1, Ordering::Relaxed),
             dag_id: dag_id.to_owned(),
             ctx,
@@ -878,6 +913,51 @@ impl DagContext {
             nesting: crate::builders::map_parallel::NestingMode::Normal,
         }
     }
+}
+
+/// Closes the registration when `register` returns and also when it panics.
+///
+/// A callback can capture a handle, which keeps the state alive. Closing
+/// moves the stored starts out of the state, so that cycle ends here.
+struct CloseRegistration {
+    state: Option<Arc<Mutex<DagState>>>,
+}
+
+impl CloseRegistration {
+    /// Closes the registration and returns the first failure.
+    fn close(mut self) -> Option<DagFailure> {
+        self.state
+            .take()
+            .and_then(|state| close_registration(&state))
+    }
+}
+
+impl Drop for CloseRegistration {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            let _ = close_registration(&state);
+        }
+    }
+}
+
+/// Marks the registration closed, validates it, and releases the stored
+/// starts. Returns the first failure.
+fn close_registration(state: &Mutex<DagState>) -> Option<DagFailure> {
+    let (failure, tasks, by_name) = {
+        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed = true;
+        DagContext::validate_locked(&mut state);
+        (
+            state.failure.take(),
+            std::mem::take(&mut state.tasks),
+            std::mem::take(&mut state.by_name),
+        )
+    };
+    // Drop the starts after the lock is released: a captured value's
+    // destructor can call a handle method, which takes the lock.
+    drop(tasks);
+    drop(by_name);
+    failure
 }
 
 /// The builder returned by [`DurableContext::dag`].
@@ -982,11 +1062,11 @@ impl DurableContext {
     /// execution with a context usage error.
     ///
     /// Do not keep the DAG context after `register` returns. A task method
-    /// called after that records nothing. `.name(...)` returns a builder whose
-    /// handle the scheduler never sees.
+    /// called after that fails the execution with a
+    /// `DagRegistrationClosedError` that names the task.
     ///
-    /// Do not catch errors from DAG task methods inside `register`. A caught
-    /// registration error leaves the DAG in a state the SDK does not check.
+    /// Task methods return no error. An invalid task call adds no task and
+    /// records the first failure. The awaited DAG returns that failure.
     ///
     /// Experimental: this method may change or be removed in a future release.
     pub(crate) fn dag<F>(&self, register: F) -> DagBuilder<false>
@@ -1278,7 +1358,8 @@ where
     /// Names must be 1 to 100 characters from `A-Z`, `a-z`, `0-9` and
     /// underscore, and must not contain `DAG_NODE_T_`.
     ///
-    /// After registration closes, this records nothing and returns a builder
+    /// After registration closes, this fails the execution with a
+    /// `DagRegistrationClosedError` that names the task. It returns a builder
     /// whose handle the scheduler never sees.
     ///
     /// Experimental: this method may change or be removed in a future release.
@@ -1342,7 +1423,7 @@ where
     /// Adds ordering dependencies. They do not add values to [`Deps`].
     ///
     /// After registration closes, the task stays unchanged and the call
-    /// records nothing.
+    /// fails the execution.
     ///
     /// Experimental: this method may change or be removed in a future release.
     pub fn after(mut self, deps: &[&dyn AnyTaskHandle]) -> Self {
@@ -1375,7 +1456,7 @@ where
     /// Runs `mutate` on the native step config when registration is open.
     ///
     /// After registration closes, the task keeps its config and the call
-    /// records nothing.
+    /// fails the execution.
     fn mutate_config(&self, mutate: impl FnOnce(&mut StepTaskConfig<O>)) {
         if NAMED {
             let state = self
@@ -1384,6 +1465,7 @@ where
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if state.closed {
+                fail_late_call(state, &self.name);
                 return;
             }
         }
@@ -1423,16 +1505,16 @@ where
         S2: Serdes<O>,
     {
         let serdes = Arc::new(serdes);
-        let closed = NAMED && {
+        if NAMED {
             let state = self
                 .dag
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            state.closed
-        };
-        if closed {
-            return self.with_serdes(serdes);
+            if state.closed {
+                fail_late_call(state, &self.name);
+                return self.with_serdes(serdes);
+            }
         }
         {
             let mut config = self.config.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1706,8 +1788,19 @@ mod tests {
         assert!(matches!(kind, OperationErrorKind::DagForeignDependency(_)));
     }
 
+    /// Asserts that `d`'s execution failed for a late call on task `task`.
+    fn assert_late_call_failed(d: &DagContext, task: &str) {
+        let fatal = d.ctx.coordinator().fatal_error().expect("a fatal error");
+        assert_eq!(fatal.error_type, "DagRegistrationClosedError");
+        assert!(
+            fatal.error_message.contains(&format!("{task:?}")),
+            "{}",
+            fatal.error_message
+        );
+    }
+
     #[test]
-    fn late_name_after_registration_returns_an_unregistered_handle() {
+    fn late_name_after_registration_fails_the_execution_and_adds_no_task() {
         let mut d = DagContext::test_context("1");
         let stored = d.clone();
         let _ = d.run_registration(|_| {});
@@ -1721,10 +1814,12 @@ mod tests {
         assert!(state.tasks.is_empty());
         assert!(state.by_name.is_empty());
         assert!(state.failure.is_none());
+        drop(state);
+        assert_late_call_failed(&d, "late");
     }
 
     #[tokio::test]
-    async fn late_name_after_dag_returns_does_not_fail_the_execution() {
+    async fn late_name_after_dag_returns_fails_the_execution() {
         let slot: Arc<Mutex<Option<DagContext>>> = Arc::new(Mutex::new(None));
         let stored = Arc::clone(&slot);
         let result = LocalRunner::new()
@@ -1756,7 +1851,10 @@ mod tests {
             )
             .await
             .expect("runner");
-        assert!(result.is_success(), "{result:?}");
+        assert!(result.is_failure(), "{result:?}");
+        assert_eq!(result.error_type(), Some("DagRegistrationClosedError"));
+        let message = result.error_message().unwrap_or_default();
+        assert!(message.contains("\"late\""), "{message}");
     }
 
     #[test]
@@ -1936,14 +2034,14 @@ mod tests {
     fn deps_reads_only_successful_values() {
         let mut d = Deps::default();
         let handle = TaskHandle::<u32> {
-            state: Arc::new(Mutex::new(DagState::default())),
+            state: Arc::new(Mutex::new(DagState::new(InvocationCoordinator::new()))),
             token: 1,
             index: 0,
             name: "a".to_owned(),
             task_id: "1-DAG_NODE_T_a".to_owned(),
             _marker: PhantomData,
         };
-        d.insert("1-DAG_NODE_T_a".to_owned(), 7_u32);
+        d.insert("1-DAG_NODE_T_a".to_owned(), Box::new(7_u32));
         assert_eq!(d.get(&handle).expect("value"), 7);
         d.insert_skipped("1-DAG_NODE_T_a".to_owned(), SkipReason::TriggerRule);
         assert!(matches!(d.get(&handle), Err(DepsError::TaskSkipped { .. })));
@@ -1975,7 +2073,7 @@ mod tests {
         assert_ne!(local.task_id(), other.task_id());
 
         let mut deps = Deps::default();
-        deps.insert(local.task_id().to_owned(), 7_u32);
+        deps.insert(local.task_id().to_owned(), Box::new(7_u32));
         assert_eq!(deps.get(&local).expect("local value"), 7);
         assert!(matches!(
             deps.get(&other),
@@ -2054,47 +2152,83 @@ mod tests {
         assert!(config.on_pause.is_none());
     }
 
-    #[test]
-    fn late_handle_mutation_after_the_dag_ends_records_nothing() {
-        let mut d = DagContext::test_context("1");
-        let handle = d
-            .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
-            .name("a")
-            .handle();
-        let _ = d.run_registration(|_| {});
+    /// A named late call: the method name and a call that consumes `T`.
+    type LateCall<T> = (&'static str, fn(T));
 
-        let _ = handle.after(&[]);
-        let state = d.state.lock().unwrap_or_else(PoisonError::into_inner);
-        assert!(state.failure.is_none());
-        drop(state);
-        assert!(d.ctx.coordinator().fatal_error().is_none());
+    #[test]
+    fn late_handle_calls_after_the_dag_ends_fail_the_execution() {
+        let calls: [LateCall<TaskHandle<u32>>; 2] = [
+            ("after", |handle| {
+                let _ = handle.after(&[]);
+            }),
+            ("run_if", |handle| handle.set_run_if(Arc::new(|_| true))),
+        ];
+        for (call, late_call) in calls {
+            let mut d = DagContext::test_context("1");
+            let handle = d
+                .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+                .name("a")
+                .handle();
+            let _ = d.run_registration(|_| {});
+            assert!(d.ctx.coordinator().fatal_error().is_none(), "{call}");
+
+            late_call(handle);
+            assert_late_call_failed(&d, "a");
+        }
     }
 
     #[test]
-    fn late_builder_mutations_after_the_dag_ends_record_nothing() {
-        let mut d = DagContext::test_context("1");
-        let builder = d
-            .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
-            .name("a");
-        let _ = d.run_registration(|_| {});
+    fn late_builder_calls_after_the_dag_ends_fail_the_execution() {
+        type Named = StepTaskBuilder<
+            u32,
+            fn(Deps, StepContext) -> std::future::Ready<Result<u32, BoxError>>,
+            std::future::Ready<Result<u32, BoxError>>,
+            crate::JsonSerdes,
+            true,
+        >;
+        let calls: [LateCall<Named>; 9] = [
+            ("deps", |b| drop(b.deps(&[]))),
+            ("after", |b| drop(b.after(&[]))),
+            ("run_if", |b| drop(b.run_if(|_| true))),
+            ("retry_strategy", |b| {
+                drop(b.retry_strategy(|_, _| crate::RetryDecision::Stop));
+            }),
+            ("retry_strategy_config", |b| {
+                drop(b.retry_strategy_config(
+                    crate::builders::RetryStrategyConfig::builder().build(),
+                ));
+            }),
+            ("serdes", |b| drop(b.serdes(crate::JsonSerdes))),
+            ("semantics", |b| {
+                drop(b.semantics(crate::StepSemantics::AtLeastOnce));
+            }),
+            ("sub_type", |b| drop(b.sub_type(OperationSubType::STEP))),
+            ("on_pause", |b| {
+                drop(b.on_pause(|_| async { Ok::<_, BoxError>(()) }));
+            }),
+        ];
+        for (call, late_call) in calls {
+            let mut d = DagContext::test_context("1");
+            let f: fn(Deps, StepContext) -> std::future::Ready<Result<u32, BoxError>> =
+                |_deps, _ctx| std::future::ready(Ok(1_u32));
+            let builder: Named = d.step(f).name("a");
+            let _ = d.run_registration(|_| {});
+            assert!(d.ctx.coordinator().fatal_error().is_none(), "{call}");
 
-        let builder = builder
-            .retry_strategy(|_, _| crate::RetryDecision::Stop)
-            .serdes(crate::JsonSerdes);
-        let state = d.state.lock().unwrap_or_else(PoisonError::into_inner);
-        assert!(state.failure.is_none());
-        drop(state);
-        assert!(d.ctx.coordinator().fatal_error().is_none());
-        let config = builder
-            .config
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        assert!(config.retry_strategy.is_none());
-        assert!(config.serdes.is_none());
+            let config = Arc::clone(&builder.config);
+            late_call(builder);
+            assert_late_call_failed(&d, "a");
+            let config = config.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(config.retry_strategy.is_none(), "{call}");
+            assert!(config.serdes.is_none(), "{call}");
+            assert!(config.semantics.is_none(), "{call}");
+            assert!(config.sub_type.is_none(), "{call}");
+            assert!(config.on_pause.is_none(), "{call}");
+        }
     }
 
     #[test]
-    fn unnamed_builder_setters_after_the_dag_ends_record_nothing() {
+    fn unnamed_builder_after_the_dag_ends_fails_the_execution_at_name() {
         let mut d = DagContext::test_context("1");
         let _ = d.run_registration(|_| {});
 
@@ -2106,15 +2240,16 @@ mod tests {
             .sub_type(OperationSubType::STEP)
             .on_pause(|_| async { Ok::<_, BoxError>(()) })
             .serdes(crate::JsonSerdes);
-        let state = d.state.lock().unwrap_or_else(PoisonError::into_inner);
-        assert!(state.failure.is_none());
-        drop(state);
+        // Before `.name(...)` the setters change only the builder.
         assert!(d.ctx.coordinator().fatal_error().is_none());
 
         let late = builder.name("late");
         assert_eq!(late.handle().index, usize::MAX);
         let state = d.state.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(state.tasks.is_empty());
         assert!(state.failure.is_none());
+        drop(state);
+        assert_late_call_failed(&d, "late");
     }
 
     #[test]
@@ -2243,6 +2378,224 @@ mod tests {
             weak.upgrade().is_none(),
             "the callback's captured Arc is still alive"
         );
+    }
+
+    #[test]
+    fn stored_task_starts_are_released_when_register_panics() {
+        let captured = Arc::new(7_u32);
+        let weak = Arc::downgrade(&captured);
+        let mut d = DagContext::test_context("1");
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            d.run_registration(move |d| {
+                let a = d
+                    .step(move |_deps, _ctx| {
+                        let _ = &captured;
+                        async { Ok::<_, BoxError>(1_u32) }
+                    })
+                    .name("a");
+                let _b = d
+                    .step({
+                        let a = a.handle();
+                        move |_deps, _ctx| {
+                            let _ = &a;
+                            async { Ok::<_, BoxError>(2_u32) }
+                        }
+                    })
+                    .name("b");
+                std::panic::resume_unwind(Box::new("register failed"));
+            })
+        }));
+        assert!(unwound.is_err(), "register panicked");
+        assert!(
+            d.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .closed
+        );
+        drop(d);
+        assert!(
+            weak.upgrade().is_none(),
+            "the callback's captured Arc is still alive"
+        );
+    }
+
+    /// Runs `f` on a new thread and fails when it does not return in time.
+    fn assert_returns(f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the call returned without a deadlock");
+    }
+
+    #[test]
+    fn a_replaced_predicate_is_dropped_after_the_lock() {
+        assert_returns(|| {
+            let d = DagContext::test_context("1");
+            let handle = d
+                .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+                .name("a")
+                .handle();
+            let reenter = Reenter {
+                handle: Mutex::new(Some(handle.clone())),
+            };
+            handle.set_run_if(Arc::new(move |_| {
+                let _ = &reenter;
+                true
+            }));
+            handle.set_run_if(Arc::new(|_| true));
+        });
+    }
+
+    #[test]
+    fn a_rejected_predicate_is_dropped_after_the_lock() {
+        assert_returns(|| {
+            let other = DagContext::test_context("2");
+            let foreign = other
+                .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+                .name("foreign");
+            let d = DagContext::test_context("1");
+            let handle = d
+                .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+                .name("a")
+                .handle();
+            let reenter = Reenter {
+                handle: Mutex::new(Some(handle)),
+            };
+            let _ = d
+                .step(|_deps, _ctx| async { Ok::<_, BoxError>(2_u32) })
+                .run_if(move |_| {
+                    let _ = &reenter;
+                    true
+                })
+                .after(&[&foreign])
+                .name("b");
+            let state = d.state.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(matches!(
+                state.failure,
+                Some(DagFailure::ForeignDependency { .. })
+            ));
+        });
+    }
+
+    #[tokio::test]
+    async fn a_running_dag_builds_task_ids_from_its_operation_id() {
+        let seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&seen);
+        let result = LocalRunner::new()
+            .run(
+                move |(): (), ctx: DurableContext| {
+                    let slot = Arc::clone(&slot);
+                    async move {
+                        let _ = ctx
+                            .dag(move |d| {
+                                let a = d
+                                    .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+                                    .name("a");
+                                *slot.lock().unwrap_or_else(PoisonError::into_inner) =
+                                    Some(a.handle().task_id().to_owned());
+                            })
+                            .name("d")
+                            .await;
+                        Ok::<_, BoxError>(())
+                    }
+                },
+                (),
+            )
+            .await
+            .expect("runner");
+        assert!(result.is_success(), "{result:?}");
+        let task_id = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!(task_id.as_deref(), Some("1-DAG_NODE_T_a"));
+    }
+
+    #[tokio::test]
+    async fn stored_step_start_in_a_dag_context_reads_its_dependency() {
+        let result = LocalRunner::new()
+            .run(
+                |(): (), ctx: DurableContext| async move {
+                    let value = ctx
+                        .run_in_child_context(|child: DurableContext| async move {
+                            let d = DagContext::new(child.clone(), test_config());
+                            let a = d
+                                .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+                                .name("a")
+                                .handle();
+                            let b = d
+                                .step({
+                                    let a = a.clone();
+                                    move |deps: Deps, _ctx| async move {
+                                        let value = deps.get(&a)?;
+                                        Ok::<_, BoxError>(value + 1)
+                                    }
+                                })
+                                .deps(&[&a])
+                                .name("b");
+                            if a.task_id() != "1-DAG_NODE_T_a"
+                                || b.handle().task_id() != "1-DAG_NODE_T_b"
+                            {
+                                return Err::<u32, BoxError>(
+                                    format!(
+                                        "task IDs {:?} {:?}",
+                                        a.task_id(),
+                                        b.handle().task_id()
+                                    )
+                                    .into(),
+                                );
+                            }
+                            let start = d
+                                .state
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .tasks
+                                .pop()
+                                .ok_or("no task b")?
+                                .start;
+                            let mut deps = Deps::default();
+                            deps.insert(a.task_id().to_owned(), Box::new(41_u32));
+                            let value = start
+                                .run(TaskStartContext {
+                                    ctx: child.clone(),
+                                    task_id: b.handle().task_id().to_owned(),
+                                    name: "b".to_owned(),
+                                    deps,
+                                })
+                                .await?;
+                            let value = value
+                                .downcast::<u32>()
+                                .map_err(|_| "unexpected result type")?;
+                            Ok(*value)
+                        })
+                        .name("d")
+                        .await?;
+                    Ok::<_, BoxError>(value)
+                },
+                (),
+            )
+            .await
+            .expect("runner");
+        assert!(result.is_success(), "{result:?}");
+        assert_eq!(result.output(), Some(&42));
+        let op = result.operation("b").expect("step record");
+        assert!(op.succeeded(), "{op:?}");
+        assert_eq!(op.result(), Some("42"));
+    }
+
+    #[test]
+    fn deps_hold_a_value_that_is_send_but_not_sync() {
+        let d = DagContext::test_context("1");
+        let handle = d
+            .step(|_deps, _ctx| async { Ok::<_, BoxError>(std::cell::Cell::new(7_u32)) })
+            .name("a")
+            .handle();
+        let mut deps = Deps::default();
+        deps.insert(
+            handle.task_id().to_owned(),
+            Box::new(std::cell::Cell::new(7_u32)),
+        );
+        assert_eq!(deps.get(&handle).expect("value").get(), 7);
     }
 
     struct Plain(u32);
