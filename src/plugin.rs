@@ -718,8 +718,9 @@ pub trait Plugin: Send + Sync {
     /// `START` to the checkpoint writer, without awaiting its response. So
     /// their `STARTED` change comes after their start hook, on every
     /// runtime flavor. A default step and a child-backed operation other
-    /// than a combinator also queue their outcome behind `START` without
-    /// awaiting it, so when both travel in one request, the first change
+    /// than a combinator or the outer context of `wait_for_callback` also
+    /// queue their outcome behind `START` without awaiting it, so the two
+    /// can share a request. When they do, the first change
     /// that lists the operation shows its outcome status, such as
     /// `SUCCEEDED` or `PENDING`, and no `STARTED` change comes.
     ///

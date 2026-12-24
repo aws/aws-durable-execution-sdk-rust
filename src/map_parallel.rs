@@ -2245,7 +2245,8 @@ where
     // 1. The start step ran (see `batch_start`): admission, task
     // ownership, the `max_concurrency` check, the replay identity check,
     // and the parent START with its start hook. The items do not wait for
-    // a queued START: the parent's outcome write does.
+    // a queued START: the parent's outcome write is queued behind it and
+    // awaits it.
     let (recorded, parent_start) = match started {
         StartStep::Refused => return std::future::pending().await,
         StartStep::Recorded(view) => (Some(view), None),

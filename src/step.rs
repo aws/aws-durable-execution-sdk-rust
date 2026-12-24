@@ -184,8 +184,8 @@ pub enum StepSemantics {
     ///
     /// The body starts without waiting for the `START` checkpoint, and
     /// the outcome (`SUCCEED`, `RETRY` or `FAIL`) is queued behind `START`
-    /// without waiting for it either, so a fast step sends both in one
-    /// request, as in the JavaScript SDK. The step returns once both are
+    /// without waiting for it either, so a fast step's `START` and outcome
+    /// can share a request, as in the JavaScript SDK. The step returns once both are
     /// acknowledged. The SDK sends checkpoints in order, so the outcome is
     /// never recorded without `START`; if `START` fails, the invocation
     /// fails. The retry strategy can run before `START` is acknowledged.
@@ -993,8 +993,8 @@ async fn await_start_write(
 /// may still be in flight, and returns the outcome write's result.
 ///
 /// The outcome is submitted before `START` is awaited, so it joins the
-/// buffer behind `START` and a fast attempt sends both in one request, as
-/// the JavaScript SDK does. The SDK sends checkpoints in order and a failed
+/// buffer behind `START`, and a fast attempt's `START` and outcome can
+/// share a request, as in the JavaScript SDK. The SDK sends checkpoints in order and a failed
 /// write stops every later one, so the outcome is never recorded without
 /// `START`. A failed `START` still fails the invocation here, before the
 /// outcome's result is read.
@@ -1013,10 +1013,13 @@ async fn write_outcome_after_start(
 
 /// Handles a successful step execution: serialize, checkpoint, return.
 ///
-/// `start` is the attempt's `START` write when it is still in flight. An
-/// awaited step awaits it before it serializes the value. An async step
-/// (see [`StepSemantics::AtLeastOnceAsync`]) awaits neither `START` nor
-/// `SUCCEED`: it queues `SUCCEED` behind `START`. The SDK sends
+/// `start` is the attempt's `START` write when it is still in flight. The
+/// value serializes while it is in flight. An awaited step queues
+/// `SUCCEED` behind it, then awaits both, and awaits it before a marked
+/// serialization failure ends the invocation. An async step (see
+/// [`StepSemantics::AtLeastOnceAsync`]) awaits neither `START` nor
+/// `SUCCEED`: it queues `SUCCEED` behind `START`, and awaits `START`
+/// before the `FAIL` of a serialization failure. The SDK sends
 /// checkpoints in order, and a failed write stops every later one (the
 /// write-failure latch), so `SUCCEED` is never recorded without `START`.
 ///

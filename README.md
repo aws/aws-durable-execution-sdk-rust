@@ -275,7 +275,7 @@ outer context of a `with_retry` block with its own record queue their
 the `START` response, as JS does. Except for the outer context of
 `wait_for_callback`, which waits for the `START` response before it writes
 its outcome, they queue their outcome behind `START` without waiting for
-its response either, so a fast operation sends both in one request, and
+its response either, so a fast operation's `START` and outcome can share a request, and
 the operation returns once both are acknowledged. When the `START` write
 fails, the invocation ends without an outcome for the operation. An item or branch with `NestingMode::Flat`, a
 virtual child context and a virtual `with_retry` block write no record of
@@ -607,8 +607,8 @@ Pass the options to `durable::run_with_options` or `durable::wrap`.
 `StepSemantics::AtLeastOnce` is the default: the SDK re-executes the
 body on resume if the previous attempt started but recorded no outcome.
 The body starts without waiting for the `START` checkpoint, and the outcome
-is queued behind `START` without waiting for it either, so a fast step sends
-both in one request, as in the JavaScript SDK. The step returns once both are
+is queued behind `START` without waiting for it either, so a fast step's
+`START` and outcome can share a request, as in the JavaScript SDK. The step returns once both are
 acknowledged. Writes are sent in order and a failed write stops every later
 one, so if `START` fails, the outcome is not written and the invocation fails.
 `AtMostOnce` treats that interruption as a failure and consults the
