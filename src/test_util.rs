@@ -21315,6 +21315,7 @@ mod tests {
     /// history read or callback call is outstanding then stays pending while
     /// the call is held, and once it is released returns its own outcome.
     #[tokio::test(start_paused = true)]
+    #[expect(clippy::panic)] // reason: reports that the held call finished
     async fn cloud_outstanding_controls_follow_the_run_failure_rules() {
         let api = Arc::new(GatedApi::new(Some(0), false));
         let mut run = event_runner().run_with::<_, u32>(Arc::clone(&api), Vec::new());
