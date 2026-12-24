@@ -784,9 +784,9 @@ pub struct DagResult {
 /// Call task methods such as [`DagContext::step`] during registration. A
 /// clone of this context shares the registration state.
 ///
-/// Do not keep the DAG context after `register` returns. A task method called
-/// after that fails the execution with a `DagRegistrationClosedError` that
-/// names the task.
+/// Do not keep the DAG context or a task handle after `register` returns. A
+/// task method called after that fails the execution with a
+/// `DagRegistrationClosedError` that names the task.
 ///
 /// Task methods return no error. An invalid task call adds no task and
 /// records the first failure. The awaited DAG returns that failure.
@@ -1061,8 +1061,8 @@ impl DurableContext {
     /// context the task receives. An operation on an outer context fails the
     /// execution with a context usage error.
     ///
-    /// Do not keep the DAG context after `register` returns. A task method
-    /// called after that fails the execution with a
+    /// Do not keep the DAG context or a task handle after `register` returns.
+    /// A task method called after that fails the execution with a
     /// `DagRegistrationClosedError` that names the task.
     ///
     /// Task methods return no error. An invalid task call adds no task and
@@ -1316,6 +1316,10 @@ use step_builder_state::{ClosureSlot, Marker};
 /// [`.name(...)`](StepTaskBuilder::name); only a named task can be used as a
 /// dependency or handle. The builder does not implement [`Future`] and cannot
 /// be awaited or spawned: the DAG scheduler runs the task.
+///
+/// After registration closes, `.name(...)` and every method on a named
+/// builder fail the execution with a `DagRegistrationClosedError` that names
+/// the task.
 ///
 /// Experimental: this struct may change or be removed in a future release.
 #[must_use = "a task builder configures a task; drop it only after naming it"]
@@ -2446,6 +2450,28 @@ mod tests {
                 true
             }));
             handle.set_run_if(Arc::new(|_| true));
+        });
+    }
+
+    #[test]
+    fn a_predicate_on_a_rejected_name_is_dropped_after_the_lock() {
+        assert_returns(|| {
+            let d = DagContext::test_context("1");
+            let handle = d
+                .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+                .name("a")
+                .handle();
+            let reenter = Reenter {
+                handle: Mutex::new(Some(handle)),
+            };
+            let rejected = d
+                .step(|_deps, _ctx| async { Ok::<_, BoxError>(2_u32) })
+                .name("bad-name");
+            assert_eq!(rejected.handle().index, usize::MAX);
+            let _ = rejected.run_if(move |_| {
+                let _ = &reenter;
+                true
+            });
         });
     }
 
