@@ -239,11 +239,11 @@ pub enum StepSemantics {
     AtLeastOnceAsync,
 
     /// The old name of [`AtLeastOnce`](Self::AtLeastOnce).
-    #[deprecated(note = "use StepSemantics::AtLeastOnce")]
+    #[deprecated(since = "1.1.0", note = "use StepSemantics::AtLeastOnce")]
     AtLeastOncePerRetry,
 
     /// The old name of [`AtMostOnce`](Self::AtMostOnce).
-    #[deprecated(note = "use StepSemantics::AtMostOnce")]
+    #[deprecated(since = "1.1.0", note = "use StepSemantics::AtMostOnce")]
     AtMostOncePerRetry,
 }
 

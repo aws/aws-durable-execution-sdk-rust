@@ -2966,7 +2966,7 @@ mod tests {
             .expect("running");
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let consumer = Schedule::idle(&coord);
-        let mut work = Box::pin(run_blocking(move || {
+        let mut work = std::pin::pin!(run_blocking(move || {
             release_rx.recv().expect("the test releases the closure");
         }));
         assert!(consumer.poll(work.as_mut()).is_pending());

@@ -5761,7 +5761,7 @@ mod tests {
         let (signal, signals) = test_support::SignalWaker::new();
         let waker = std::task::Waker::from(Arc::clone(&signal));
         let mut cx = Context::from_waker(&waker);
-        let mut waiter = Box::pin(held.plugins.changes_delivered(&held.log));
+        let mut waiter = std::pin::pin!(held.plugins.changes_delivered(&held.log));
         assert!(waiter.as_mut().poll(&mut cx).is_pending());
         assert_eq!(held.plugins.delivery_waiter_count(), 1);
         assert_eq!(signal.woken(), 0);
@@ -5786,7 +5786,7 @@ mod tests {
         let (latest, latest_signals) = test_support::SignalWaker::new();
         let first_waker = std::task::Waker::from(Arc::clone(&first));
         let latest_waker = std::task::Waker::from(Arc::clone(&latest));
-        let mut waiter = Box::pin(held.plugins.changes_delivered(&held.log));
+        let mut waiter = std::pin::pin!(held.plugins.changes_delivered(&held.log));
         for _ in 0..100 {
             assert!(
                 waiter
@@ -5853,7 +5853,7 @@ mod tests {
                 let plugins = target.get().unwrap().upgrade().unwrap();
                 plugins.push_operation_change(change_entry("b"));
                 let log = CheckpointLog::empty();
-                let mut waiter = Box::pin(plugins.changes_delivered(&log));
+                let mut waiter = std::pin::pin!(plugins.changes_delivered(&log));
                 let ready = waiter.as_mut().poll(&mut noop_context()).is_ready();
                 inner.lock().unwrap().get_or_insert(ready);
             }));
@@ -5862,7 +5862,7 @@ mod tests {
         target.set(Arc::downgrade(&plugins)).unwrap();
         plugins.push_operation_change(change_entry("a"));
         let log = CheckpointLog::empty();
-        let mut waiter = Box::pin(plugins.changes_delivered(&log));
+        let mut waiter = std::pin::pin!(plugins.changes_delivered(&log));
         assert!(waiter.as_mut().poll(&mut noop_context()).is_ready());
         assert_eq!(*inner.lock().unwrap(), Some(true));
         assert_eq!(recorder.updated_ids(), [["a"], ["b"]]);
