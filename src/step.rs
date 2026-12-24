@@ -5657,8 +5657,7 @@ mod pause_tests {
         assert_eq!(reasons, [format!("Step \"{wire_id}\" failed attempt 1")]);
     }
 
-    /// The submitter step of `wait_for_callback` honors `pause`. It is
-    /// unnamed, so the reason names its wire ID.
+    /// The pause reason uses the same submitter name as the hook.
     #[tokio::test]
     async fn wait_for_callback_submitter_pauses() {
         let client = pausing_client(Ok(()));
@@ -5674,9 +5673,8 @@ mod pause_tests {
         let outcome =
             crate::driver::test_support::outcome_of(ctx.clone(), ownership, signal, callback).await;
         assert_eq!(outcome, InvocationOutcome::Pending);
-        let wire_id = crate::engine::compute_wire_id_public("1-2");
         let reasons: Vec<String> = client.pause_calls().into_iter().map(|c| c.reason).collect();
-        assert_eq!(reasons, [format!("Step \"{wire_id}\" failed attempt 1")]);
+        assert_eq!(reasons, ["Step \"cb-submitter\" failed attempt 1"]);
     }
 
     /// A retry without `pause`, from `RetryDecision::retry` or the default
