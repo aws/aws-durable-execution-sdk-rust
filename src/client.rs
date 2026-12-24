@@ -1787,7 +1787,7 @@ mod tests {
     /// (a) The transport reports the response as `Ok` with no token.
     /// (b) A request without an `EXECUTION` update withdraws the token: the
     /// handler answers exactly `{"Status":"PENDING"}` after one request,
-    /// the step's START, and sends no terminal `FAIL`.
+    /// the step's START and SUCCEED, and sends no terminal `FAIL`.
     /// (c) A request with an `EXECUTION` update is exempt: the call returns
     /// `Ok`, no latch is set, the phase stays `Running`, and no WARN is
     /// logged.
@@ -1824,10 +1824,15 @@ mod tests {
             .clone();
         assert_eq!(requests.len(), 1, "{requests:?}");
         let first = requests.first().expect("one request");
-        assert_eq!(first.len(), 1, "{first:?}");
-        let start = first.first().expect("the step's START");
-        assert_eq!(start.id(), FIRST_ROOT_WIRE_ID);
-        assert_eq!(start.action(), &OperationAction::Start);
+        let actions: Vec<_> = first.iter().map(|u| (u.id(), u.action().clone())).collect();
+        assert_eq!(
+            actions,
+            [
+                (FIRST_ROOT_WIRE_ID, OperationAction::Start),
+                (FIRST_ROOT_WIRE_ID, OperationAction::Succeed),
+            ],
+            "{first:?}"
+        );
         assert!(
             requests
                 .iter()

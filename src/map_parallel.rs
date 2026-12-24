@@ -1352,16 +1352,24 @@ struct ItemRequest<IS> {
 }
 
 impl<IS> ItemRequest<IS> {
-    /// Waits for the item's retained `START` write before the item writes
-    /// its outcome `action` (see [`DurableContext::await_retained_start`]).
-    async fn await_start(&self, action: OperationAction) -> Result<(), OperationError> {
+    /// Writes `updates`, the item's outcome `action`, queued behind the
+    /// item's retained `START` write (see
+    /// [`DurableContext::checkpoint_outcome_after_start`]).
+    async fn checkpoint_outcome(
+        &self,
+        action: OperationAction,
+        updates: Vec<OperationUpdate>,
+    ) -> Result<
+        Result<crate::client::CheckpointOutput, crate::client::ExecutionClientError>,
+        OperationError,
+    > {
         let start = self
             .start
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         self.ctx
-            .await_retained_start(self.child_op_id.wire(), start, action)
+            .checkpoint_outcome_after_start(self.child_op_id.wire(), start, action, updates)
             .await
     }
 }
@@ -1584,7 +1592,6 @@ where
             {
                 Ok(serialized) => serialized,
                 Err(op_err) => {
-                    req.await_start(OperationAction::Fail).await?;
                     let wire = crate::error::serialization_failure_wire(&op_err);
                     let update = build_child_fail_update(
                         &child_wire,
@@ -1594,7 +1601,10 @@ where
                         &wire,
                         req.ctx.preserves_children(1),
                     );
-                    if let Err(client_err) = writer.checkpoint_updates(vec![update]).await {
+                    if let Err(client_err) = req
+                        .checkpoint_outcome(OperationAction::Fail, vec![update])
+                        .await?
+                    {
                         return writer.checkpoint_failure_unrecoverable(client_err).await;
                     }
                     item_ended(
@@ -1645,8 +1655,10 @@ where
             // a `ReplayChildren` result.
             let result = update.payload().map(str::to_owned);
 
-            req.await_start(OperationAction::Succeed).await?;
-            if let Err(err) = writer.checkpoint_updates(vec![update]).await {
+            if let Err(err) = req
+                .checkpoint_outcome(OperationAction::Succeed, vec![update])
+                .await?
+            {
                 return writer.checkpoint_failure_unrecoverable(err).await;
             }
             item_ended(
@@ -1710,8 +1722,10 @@ where
                 .build()
                 .expect("all required OperationUpdate fields set");
 
-            req.await_start(OperationAction::Fail).await?;
-            if let Err(client_err) = writer.checkpoint_updates(vec![update]).await {
+            if let Err(client_err) = req
+                .checkpoint_outcome(OperationAction::Fail, vec![update])
+                .await?
+            {
                 return writer.checkpoint_failure_unrecoverable(client_err).await;
             }
             item_ended(
@@ -2873,7 +2887,7 @@ where
             // As in JS, the START is queued, then `on_operation_start`
             // fires, then the START is released, and the body starts
             // without waiting for its response. The item's outcome write
-            // waits for it (see `ItemRequest::await_start`). A failed
+            // is queued behind it (see `ItemRequest::checkpoint_outcome`). A failed
             // START ends the invocation there, rather than as an item
             // failure, so a tolerant completion config cannot absorb a
             // checkpoint failure.
@@ -3542,11 +3556,12 @@ async fn checkpoint_batch_success_serialized(
     // The end hook reports the payload the update carries.
     let result = update.payload().map(str::to_owned);
 
-    // The outcome waits for the parent's START write, still in flight
-    // when this invocation queued it.
-    ctx.await_retained_start(parent_wire, start, OperationAction::Succeed)
-        .await?;
-    if let Err(err) = ctx.checkpoint_updates(vec![update]).await {
+    // The outcome is queued behind the parent's START write, still in
+    // flight when this invocation queued it.
+    if let Err(err) = ctx
+        .checkpoint_outcome_after_start(parent_wire, start, OperationAction::Succeed, vec![update])
+        .await?
+    {
         return ctx.checkpoint_failure_unrecoverable(err).await;
     }
     if let Some(plugins) = ctx.plugins() {

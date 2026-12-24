@@ -603,9 +603,11 @@ Pass the options to `durable::run_with_options` or `durable::wrap`.
 
 `StepSemantics::AtLeastOnce` is the default: the SDK re-executes the
 body on resume if the previous attempt started but recorded no outcome.
-The body starts without waiting for the `START` checkpoint. The outcome is
-written only after `START` is acknowledged; if `START` fails, the outcome is
-not written and the invocation fails.
+The body starts without waiting for the `START` checkpoint, and the outcome
+is queued behind `START` without waiting for it either, so a fast step sends
+both in one request, as in the JavaScript SDK. The step returns once both are
+acknowledged. Writes are sent in order and a failed write stops every later
+one, so if `START` fails, the outcome is not written and the invocation fails.
 `AtMostOnce` treats that interruption as a failure and consults the
 retry strategy, so a non-idempotent body never runs twice for the same
 attempt. The strategy sees `StepErrorKind::Interrupted`, and the recorded

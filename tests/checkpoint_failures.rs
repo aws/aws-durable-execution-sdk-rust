@@ -34,20 +34,20 @@ const CHECKPOINT_EXECUTION_FAILED: &str = "CheckpointUnrecoverableExecutionError
 /// permanently rejects fails the execution after one body execution, not
 /// at the execution timeout.
 ///
-/// `fail_checkpoints_after(1, 1)` lets the step's START write through and
-/// permanently rejects its SUCCEED write (the oversized-result shape). The
-/// old behavior looped: body runs, write rejected, invocation errors,
-/// re-invoke finds `Started`, body re-runs: until the execution timeout,
-/// side effects firing once per lap. Now the SDK fails the execution in the
-/// same invocation and sends nothing more, so the step's record stays at
-/// its accepted `START`.
+/// The step's START and SUCCEED travel in one request, and
+/// `fail_checkpoints_after(0, 1)` permanently rejects it (the
+/// oversized-result shape). The old behavior looped: body runs, write
+/// rejected, invocation errors, re-invoke, body re-runs: until the
+/// execution timeout, side effects firing once per lap. Now the SDK fails
+/// the execution in the same invocation and sends nothing more, so the
+/// step has no record.
 #[tokio::test]
 async fn permanently_rejected_result_fails_execution_after_one_body_run() {
     let body_runs = Arc::new(AtomicU32::new(0));
     let body_runs_h = Arc::clone(&body_runs);
 
     let result = LocalRunner::new()
-        .fail_checkpoints_after(1, 1)
+        .fail_checkpoints_after(0, 1)
         .run(
             move |_event: serde_json::Value, ctx: durable::DurableContext| {
                 let body_runs = Arc::clone(&body_runs_h);
@@ -89,21 +89,23 @@ async fn permanently_rejected_result_fails_execution_after_one_body_run() {
         "the FAILED envelope carries the unrecoverable-execution type"
     );
 
-    // No terminal FAIL: the step's record stays at its last accepted
-    // update, the START, with no error.
-    let step_op = result
-        .operations()
-        .iter()
-        .find(|op| op.name() == Some("permanently-rejected"))
-        .expect("the step's operation record exists");
-    assert_eq!(step_op.status(), OperationStatus::Started);
-    assert_eq!(step_op.error_type(), None);
+    // No terminal FAIL, and no record: the rejected request carried the
+    // step's START with its SUCCEED.
+    assert!(
+        result
+            .operations()
+            .iter()
+            .all(|op| op.name() != Some("permanently-rejected")),
+        "{:?}",
+        result.operations()
+    );
 }
 
 /// Issue #43 acceptance test 2: a handler that wraps a step in a catch
 /// cannot observe a checkpoint API failure.
 ///
-/// The step's SUCCEED write is permanently rejected. Pre-#43 the failure
+/// The request carrying the step's START and SUCCEED is permanently
+/// rejected. Pre-#43 the failure
 /// surfaced as a catchable `OperationError`, letting the handler branch on
 /// a decision no checkpoint records (replay divergence). Now the handler
 /// future is dropped at the await point, neither the catch branch nor any
@@ -116,7 +118,7 @@ async fn catch_cannot_observe_checkpoint_api_failure() {
     let after_step_h = Arc::clone(&after_step);
 
     let result = LocalRunner::new()
-        .fail_checkpoints_after(1, 1)
+        .fail_checkpoints_after(0, 1)
         .run(
             move |_event: serde_json::Value, ctx: durable::DurableContext| {
                 let caught = Arc::clone(&caught_h);
@@ -289,7 +291,8 @@ async fn serialization_failure_persists_fail_and_replays_without_rerun() {
 /// The retryable half of the #43 contract: a checkpoint failure that
 /// exhausts the client's internal retries fails the INVOCATION with no
 /// further writes. The service re-invokes (the interruption recovery
-/// path), replay finds the step still `Started`, the body re-runs under
+/// path), replay finds no record of the step, whose START travelled with
+/// its SUCCEED in the failed request, the body re-runs under
 /// the documented `AtLeastOnce` contract, and the execution
 /// converges when the channel recovers.
 #[tokio::test]
@@ -298,7 +301,7 @@ async fn retryable_exhaustion_fails_invocation_and_reinvocation_converges() {
     let body_runs_h = Arc::clone(&body_runs);
 
     let result = LocalRunner::new()
-        .fail_checkpoints_after_retryable(1, 1)
+        .fail_checkpoints_after_retryable(0, 1)
         .run(
             move |_event: serde_json::Value, ctx: durable::DurableContext| {
                 let body_runs = Arc::clone(&body_runs_h);
@@ -337,7 +340,7 @@ async fn retryable_exhaustion_fails_invocation_and_reinvocation_converges() {
         body_runs.load(Ordering::SeqCst),
         2,
         "the interrupted attempt re-runs the body (AtLeastOnce): \
-         the record stayed Started because nothing further was written"
+         nothing of the failed request was recorded"
     );
     let step_op = result
         .operations()

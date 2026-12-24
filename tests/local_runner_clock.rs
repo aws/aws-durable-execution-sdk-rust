@@ -136,8 +136,8 @@ async fn one_step((): (), ctx: DurableContext) -> Result<u32, BoxError> {
 }
 
 /// `checkpoint_latency` delays each checkpoint response in tokio time and
-/// changes nothing else. The step sends its START and its
-/// SUCCEED in two requests, so the run takes at least twice the latency.
+/// changes nothing else. The step sends its START and its SUCCEED in one
+/// request, so the run takes the latency once, not twice.
 #[tokio::test(start_paused = true)]
 async fn checkpoint_latency_delays_responses_and_changes_nothing_else() {
     let latency = Duration::from_millis(50);
@@ -154,8 +154,8 @@ async fn checkpoint_latency_delays_responses_and_changes_nothing_else() {
 
     assert!(delayed.is_success(), "{:?}", delayed.error_message());
     assert!(
-        elapsed >= latency * 2,
-        "two checkpoint responses took {elapsed:?}"
+        elapsed >= latency && elapsed < latency * 2,
+        "one checkpoint response took {elapsed:?}"
     );
     assert_eq!(delayed.output(), Some(&42));
     assert_eq!(delayed.output(), baseline.output());

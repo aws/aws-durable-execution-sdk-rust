@@ -595,9 +595,9 @@ where
     /// serialization for consistency with the checkpointed path and
     /// checkpoints nothing.
     ///
-    /// A live outcome write first waits for `start`, the cycle's `START`
-    /// write. When that write fails, the invocation ends and no outcome is
-    /// written.
+    /// A live outcome write is queued behind `start`, the cycle's `START`
+    /// write, without waiting for it, so both can travel in one request.
+    /// When `START` fails, the invocation ends and no outcome is written.
     #[expect(clippy::too_many_lines)] // reason: the two modes and both outcomes read better in one match
     async fn settle(
         self,
@@ -652,8 +652,6 @@ where
                 {
                     Ok(serialized) => serialized,
                     Err(op_err) => {
-                        ctx.await_retained_start(&wire_id, start, OperationAction::Fail)
-                            .await?;
                         let wire = crate::error::serialization_failure_wire(&op_err);
                         let update = build_child_fail_update(
                             &wire_id,
@@ -662,7 +660,15 @@ where
                             &ctx,
                             &wire,
                         );
-                        if let Err(client_err) = ctx.checkpoint_updates(vec![update]).await {
+                        if let Err(client_err) = ctx
+                            .checkpoint_outcome_after_start(
+                                &wire_id,
+                                start,
+                                OperationAction::Fail,
+                                vec![update],
+                            )
+                            .await?
+                        {
                             return ctx.checkpoint_failure_unrecoverable(client_err).await;
                         }
                         child_failed(&ctx, &wire_id, sub_type, name.as_deref(), &wire);
@@ -687,8 +693,6 @@ where
                 } else {
                     (serialized, None)
                 };
-                ctx.await_retained_start(&wire_id, start, OperationAction::Succeed)
-                    .await?;
                 let update = build_succeed_update(
                     &wire_id,
                     name.as_deref(),
@@ -700,7 +704,15 @@ where
                 // The end hook reports the payload the update carries: the
                 // summary, or `""`, for a `ReplayChildren` result.
                 let result = update.payload().map(str::to_owned);
-                if let Err(err) = ctx.checkpoint_updates(vec![update]).await {
+                if let Err(err) = ctx
+                    .checkpoint_outcome_after_start(
+                        &wire_id,
+                        start,
+                        OperationAction::Succeed,
+                        vec![update],
+                    )
+                    .await?
+                {
                     return ctx.checkpoint_failure_unrecoverable(err).await;
                 }
                 if let Some(plugins) = ctx.plugins() {
@@ -726,10 +738,9 @@ where
             (ChildRunMode::Live, Err((child_err, wire))) => {
                 // Failure: checkpoint FAIL with error details. A runner's
                 // wire is the one its end hooks saw.
-                ctx.await_retained_start(&wire_id, start, OperationAction::Fail)
-                    .await?;
                 Err(checkpoint_live_failure(
                     &ctx,
+                    start,
                     name.as_deref(),
                     sub_type,
                     &wire_id,
@@ -853,6 +864,7 @@ fn build_succeed_update(
 /// (see [`DurableContext::checkpoint_failure_unrecoverable`]).
 async fn checkpoint_live_failure(
     ctx: &DurableContext,
+    start: Option<SubmittedWrite>,
     name: Option<&str>,
     sub_type: &str,
     wire_id: &str,
@@ -868,9 +880,15 @@ async fn checkpoint_live_failure(
     let update = build_child_fail_update(wire_id, name, sub_type, ctx, &wire);
 
     // A rejected FAIL write fails the invocation, and the child writes
-    // nothing more.
-    if let Err(client_err) = ctx.checkpoint_updates(vec![update]).await {
-        return ctx.checkpoint_failure_unrecoverable(client_err).await;
+    // nothing more. The FAIL is queued behind the child's `START` (see
+    // `DurableContext::checkpoint_outcome_after_start`).
+    match ctx
+        .checkpoint_outcome_after_start(wire_id, start, OperationAction::Fail, vec![update])
+        .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(client_err)) => return ctx.checkpoint_failure_unrecoverable(client_err).await,
+        Err(start_failed) => return start_failed,
     }
     child_failed(ctx, wire_id, sub_type, name, &wire);
 
@@ -1830,9 +1848,10 @@ mod tests {
         assert_eq!(succeed.sub_type(), Some("Checkout"));
     }
 
-    /// Runs `child` with the START write accepted and the next write
-    /// rejected, and returns the recorded updates.
-    async fn reject_second_write<F>(
+    /// Runs `child` with the write that carries its outcome rejected,
+    /// and returns the recorded updates. The outcome is queued behind
+    /// `START`, so both travel in the rejected request.
+    async fn reject_outcome_write<F>(
         ctx: DurableContext,
         client: &crate::client::InMemoryExecutionClient,
         child: F,
@@ -1843,7 +1862,6 @@ mod tests {
     {
         use crate::client::TestResponse;
 
-        client.enqueue_checkpoint_response(TestResponse::Success(vec![]));
         client.enqueue_checkpoint_response(TestResponse::NonRetryableError(
             "payload rejected".to_owned(),
         ));
@@ -1865,7 +1883,7 @@ mod tests {
     /// The write the service rejects carries the custom subtype, and no
     /// terminal FAIL follows it: a rejected SUCCEED, a rejected FAIL of a
     /// body failure, and a rejected FAIL of a serialization failure. The
-    /// child's record stays at its accepted START.
+    /// outcome travels with its START in the rejected request.
     #[tokio::test]
     async fn custom_sub_type_on_rejected_write_and_no_terminal_fail() {
         // A rejected SUCCEED.
@@ -1874,7 +1892,7 @@ mod tests {
             .run_in_child_context(|_child| async { Ok(1_u32) })
             .name("c")
             .sub_type(checkout());
-        let updates = reject_second_write(ctx, &client, child).await;
+        let updates = reject_outcome_write(ctx, &client, child).await;
         assert_eq!(
             checkout_actions(&updates, "c"),
             [OperationAction::Start, OperationAction::Succeed]
@@ -1886,7 +1904,7 @@ mod tests {
             .run_in_child_context(|_child| async { Err::<u32, crate::BoxError>("no".into()) })
             .name("c")
             .sub_type(checkout());
-        let updates = reject_second_write(ctx, &client, child).await;
+        let updates = reject_outcome_write(ctx, &client, child).await;
         assert_eq!(
             checkout_actions(&updates, "c"),
             [OperationAction::Start, OperationAction::Fail]
@@ -1899,7 +1917,7 @@ mod tests {
             .name("c")
             .sub_type(checkout())
             .serdes(PlainSerializeFailure);
-        let updates = reject_second_write(ctx, &client, child).await;
+        let updates = reject_outcome_write(ctx, &client, child).await;
         assert_eq!(
             checkout_actions(&updates, "c"),
             [OperationAction::Start, OperationAction::Fail]
