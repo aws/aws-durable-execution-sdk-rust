@@ -186,15 +186,18 @@ impl Deps {
     /// result, and [`DepsError::TaskSkipped`] when it was skipped.
     pub fn get<T: Clone + 'static>(&self, handle: &TaskHandle<T>) -> Result<T, DepsError> {
         match self.values.get(handle.task_id()) {
-            Some(DepsValue::Succeeded(value)) => value
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .downcast_ref::<T>()
-                .cloned()
-                .ok_or_else(|| DepsError::TaskFailed {
-                    task: handle.name().to_owned(),
-                    source: "dependency result has an unexpected type".into(),
-                }),
+            Some(DepsValue::Succeeded(value)) => {
+                #[expect(clippy::expect_used)]
+                // reason: `Deps` is keyed by the task ID, and a task stores a
+                // value of its own output type, which is the handle's `T`.
+                let value = value
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .downcast_ref::<T>()
+                    .cloned()
+                    .expect("a handle's type matches its task's result");
+                Ok(value)
+            }
             Some(DepsValue::Failed(message)) => Err(DepsError::TaskFailed {
                 task: handle.name().to_owned(),
                 source: message.clone().into(),
@@ -728,13 +731,11 @@ fn has_cycle(state: &DagState) -> bool {
     let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); count];
     for (index, entry) in state.tasks.iter().enumerate() {
         for dep in entry.data_deps.iter().chain(&entry.ordering_deps) {
-            if dep.index < count {
-                if let Some(neighbors) = adjacency.get_mut(dep.index) {
-                    neighbors.push(index);
-                }
-                if let Some(degree) = indegree.get_mut(index) {
-                    *degree += 1;
-                }
+            if let Some(neighbors) = adjacency.get_mut(dep.index) {
+                neighbors.push(index);
+            }
+            if let Some(degree) = indegree.get_mut(index) {
+                *degree += 1;
             }
         }
     }
@@ -784,9 +785,11 @@ pub struct DagResult {
 /// Call task methods such as [`DagContext::step`] during registration. A
 /// clone of this context shares the registration state.
 ///
-/// Do not keep the DAG context or a task handle after `register` returns. A
-/// task method called after that fails the execution with a
-/// `DagRegistrationClosedError` that names the task.
+/// Do not keep the DAG context or a task handle after `register` returns.
+/// After that, `.name(...)` and every method on a named task builder or a
+/// task handle fail the execution with a `DagRegistrationClosedError` that
+/// names the task. An unnamed builder records nothing, because no task exists
+/// until `.name(...)`.
 ///
 /// Task methods return no error. An invalid task call adds no task and
 /// records the first failure. The awaited DAG returns that failure.
@@ -1010,7 +1013,7 @@ impl<const NAMED: bool> DagBuilder<NAMED> {
         self
     }
 
-    /// Sets the default nesting of map and parallel tasks.
+    /// Sets the default nesting of map tasks.
     ///
     /// Experimental: this method may change or be removed in a future release.
     pub fn nesting(mut self, mode: crate::builders::map_parallel::NestingMode) -> Self {
@@ -1062,11 +1065,15 @@ impl DurableContext {
     /// execution with a context usage error.
     ///
     /// Do not keep the DAG context or a task handle after `register` returns.
-    /// A task method called after that fails the execution with a
-    /// `DagRegistrationClosedError` that names the task.
+    /// After that, `.name(...)` and every method on a named task builder or a
+    /// task handle fail the execution with a `DagRegistrationClosedError` that
+    /// names the task. An unnamed builder records nothing, because no task
+    /// exists until `.name(...)`.
     ///
     /// Task methods return no error. An invalid task call adds no task and
     /// records the first failure. The awaited DAG returns that failure.
+    ///
+    /// Return the values you need from the DAG, not the [`DagResult`].
     ///
     /// Experimental: this method may change or be removed in a future release.
     pub(crate) fn dag<F>(&self, register: F) -> DagBuilder<false>
@@ -1362,6 +1369,12 @@ where
     /// Names must be 1 to 100 characters from `A-Z`, `a-z`, `0-9` and
     /// underscore, and must not contain `DAG_NODE_T_`.
     ///
+    /// A UUID or an ARN contains other characters, such as `-` and `:`. So a
+    /// caller that builds names from such IDs maps them to the allowed
+    /// characters. The mapping must not map two different IDs to the same
+    /// name. A duplicate name fails registration with
+    /// `DagDuplicateTaskError`.
+    ///
     /// After registration closes, this fails the execution with a
     /// `DagRegistrationClosedError` that names the task. It returns a builder
     /// whose handle the scheduler never sees.
@@ -1442,6 +1455,11 @@ where
 
     /// Sets a synchronous, deterministic predicate that runs before the
     /// operation starts.
+    ///
+    /// The scheduler evaluates skips again on each invocation until the DAG
+    /// checkpoint exists. So the predicate must return the same value for the
+    /// same dependency results, and its code must stay the same across the
+    /// invocations of one execution.
     ///
     /// Experimental: this method may change or be removed in a future release.
     pub fn run_if<P>(mut self, predicate: P) -> Self
@@ -2473,6 +2491,75 @@ mod tests {
                 true
             });
         });
+    }
+
+    #[test]
+    fn dependencies_on_a_rejected_name_add_no_edge() {
+        assert_returns(|| {
+            let d = DagContext::test_context("1");
+            let a = d
+                .step(|_deps, _ctx| async { Ok::<_, BoxError>(1_u32) })
+                .name("a");
+            let rejected = d
+                .step(|_deps, _ctx| async { Ok::<_, BoxError>(2_u32) })
+                .name("bad-name");
+            assert_eq!(rejected.handle().index, usize::MAX);
+            let rejected = rejected.deps(&[&a]);
+            let _ = rejected.handle().after(&[&a]);
+            let state = d.state.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(state.tasks.len(), 1);
+            assert!(state.by_name.contains_key("a"));
+            let entry = state.tasks.first().expect("task a");
+            assert!(entry.data_deps.is_empty());
+            assert!(entry.ordering_deps.is_empty());
+            assert!(matches!(
+                state.failure,
+                Some(DagFailure::InvalidTaskName { .. })
+            ));
+        });
+    }
+
+    #[tokio::test]
+    async fn a_different_operation_at_the_dag_id_passes_through() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let kinds: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&kinds);
+        let _ = LocalRunner::new()
+            .run(
+                move |(): (), ctx: DurableContext| {
+                    let invocation = invocations.fetch_add(1, Ordering::SeqCst);
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        if invocation == 0 {
+                            ctx.step(|_| async { Ok::<_, BoxError>(1_u32) })
+                                .name("x")
+                                .await?;
+                        } else {
+                            let err = ctx
+                                .dag(|_| {})
+                                .name("x")
+                                .await
+                                .expect_err("a step record at the DAG's ID");
+                            seen.lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .push(matches!(
+                                    err.kind(),
+                                    OperationErrorKind::NonDeterministicExecution(_)
+                                ));
+                            return Err::<(), BoxError>(err.into());
+                        }
+                        ctx.wait(Duration::from_secs(1)).name("tail").await?;
+                        Ok::<_, BoxError>(())
+                    }
+                },
+                (),
+            )
+            .await
+            .expect("runner");
+        let kinds = kinds.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(*kinds, [true], "one non-deterministic execution error");
     }
 
     #[test]
