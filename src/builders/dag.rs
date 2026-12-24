@@ -1439,8 +1439,8 @@ where
 
     /// Adds ordering dependencies. They do not add values to [`Deps`].
     ///
-    /// After registration closes, the task stays unchanged and the call
-    /// fails the execution.
+    /// On a named builder, after registration closes, the task stays
+    /// unchanged and the call fails the execution.
     ///
     /// Experimental: this method may change or be removed in a future release.
     pub fn after(mut self, deps: &[&dyn AnyTaskHandle]) -> Self {
