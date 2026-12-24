@@ -717,7 +717,11 @@ pub trait Plugin: Send + Sync {
     /// call `on_operation_start` synchronously, and only then release
     /// `START` to the checkpoint writer, without awaiting its response. So
     /// their `STARTED` change comes after their start hook, on every
-    /// runtime flavor.
+    /// runtime flavor. A default step and a child-backed operation other
+    /// than a combinator also queue their outcome behind `START` without
+    /// awaiting it, so when both travel in one request, the first change
+    /// that lists the operation shows its outcome status, such as
+    /// `SUCCEEDED` or `PENDING`, and no `STARTED` change comes.
     ///
     /// The hook runs synchronously. A plugin must not assume which task
     /// calls it: an operation's task, a task that sent a refresh, or the

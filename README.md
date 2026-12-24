@@ -272,9 +272,12 @@ map item and `parallel` or `parallel_mixed` branch with
 `NestingMode::Normal`, the outer context of `wait_for_callback`, and the
 outer context of a `with_retry` block with its own record queue their
 `START`, fire `on_operation_start`, and start their body without waiting for
-the `START` response, as JS does. Their outcome write waits for that
-response, and when the `START` write fails, the invocation ends without an
-outcome for the operation. An item or branch with `NestingMode::Flat`, a
+the `START` response, as JS does. Except for the outer context of
+`wait_for_callback`, which waits for the `START` response before it writes
+its outcome, they queue their outcome behind `START` without waiting for
+its response either, so a fast operation sends both in one request, and
+the operation returns once both are acknowledged. When the `START` write
+fails, the invocation ends without an outcome for the operation. An item or branch with `NestingMode::Flat`, a
 virtual child context and a virtual `with_retry` block write no record of
 their own, so they queue no `START` of their own; the attempts of a virtual
 `with_retry` block queue theirs.

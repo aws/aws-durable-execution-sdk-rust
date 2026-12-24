@@ -1464,18 +1464,20 @@ async fn step_terminal_replay_fires_nothing() {
 }
 
 /// A step whose body outlasts its START round trip, so the START is
-/// recorded on its own before the SUCCEED.
+/// recorded on its own before the SUCCEED. Under paused tokio time the
+/// clock advances only once the runtime is idle, after the START request
+/// was answered.
 async fn slow_step_a(_e: (), ctx: DurableContext) -> Result<String, BoxError> {
     Ok(ctx
         .step(|_| async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
             Ok("task-a".to_owned())
         })
         .name("a")
         .await?)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn step_reentry_after_interruption() {
     let ops = Ops::default();
     let result = ops_runner(&ops)
@@ -4047,6 +4049,43 @@ async fn failed_child_write_fires_no_end_hook() {
         .await
         .expect("runner");
     assert!(result.is_failure());
+    let hooks: Vec<(usize, &str)> = tree.of("parent").iter().map(|r| (r.inv, r.hook)).collect();
+    assert_eq!(hooks, [(1, "start")]);
+}
+
+/// A rejected `SUCCEED` write of a child context whose `START` was
+/// accepted on its own fails the execution, leaves the child `STARTED`,
+/// and fires no end hook for the child. Under paused tokio time the
+/// child's body sleeps until the runtime is idle, after its `START` was
+/// answered, so the `SUCCEED` goes in the next request.
+#[tokio::test(start_paused = true)]
+async fn failed_child_write_after_accepted_start_fires_no_end_hook() {
+    let tree = Tree::contexts();
+    let result = tree
+        .runner()
+        .fail_checkpoints_after(1, 1)
+        .run(
+            |_e: (), ctx: DurableContext| async move {
+                Ok::<u32, BoxError>(
+                    ctx.run_in_child_context(|_child| async {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        Ok(1_u32)
+                    })
+                    .name("parent")
+                    .await?,
+                )
+            },
+            (),
+        )
+        .await
+        .expect("runner");
+    assert!(result.is_failure());
+    let parent = result
+        .operations()
+        .iter()
+        .find(|op| op.name() == Some("parent"))
+        .expect("the child's START was recorded");
+    assert_eq!(parent.status(), OperationStatus::Started);
     let hooks: Vec<(usize, &str)> = tree.of("parent").iter().map(|r| (r.inv, r.hook)).collect();
     assert_eq!(hooks, [(1, "start")]);
 }
