@@ -184,11 +184,22 @@ pub enum StepSemantics {
     ///
     /// The body starts without waiting for the `START` checkpoint, and
     /// the outcome (`SUCCEED`, `RETRY` or `FAIL`) is queued behind `START`
-    /// without waiting for it either, so a fast step's `START` and outcome
-    /// can share a request, as in the JavaScript SDK. The step returns once both are
-    /// acknowledged. The SDK sends checkpoints in order, so the outcome is
-    /// never recorded without `START`; if `START` fails, the invocation
-    /// fails. The retry strategy can run before `START` is acknowledged.
+    /// without waiting for it either, as in the JavaScript SDK. The step
+    /// returns once both are acknowledged. The retry strategy and the
+    /// serializer can run before `START` is acknowledged.
+    ///
+    /// The two share a request only when `START` was not sent yet when the
+    /// outcome is queued: when the body never yields, when `START` waits
+    /// behind a request already in flight (as for map and parallel items),
+    /// or while a nonzero
+    /// [`checkpoint_delay`](crate::OptionsBuilder::checkpoint_delay) holds
+    /// it. A body with a yielding `.await` sends `START` on its own first.
+    ///
+    /// A request's updates are applied atomically, and the SDK sends
+    /// checkpoints in order, so the outcome is never recorded without
+    /// `START`; if `START` fails, the invocation fails. A step future that
+    /// is dropped while it waits for `START` still has its queued outcome
+    /// written.
     #[default]
     AtLeastOnce,
 
@@ -1056,22 +1067,19 @@ async fn handle_success<O, S: Serdes<O>>(
     // error ends the invocation, so an awaited step first awaits `START`:
     // a failed `START` must decide the outcome of the invocation, not the
     // retryable serdes fault.
-    let serialized = match serialize_value(
-        ctx,
-        name,
-        serdes,
-        value,
-        serdes_ctx.clone(),
-        if asynchronous { None } else { Some(&mut start) },
-    )
-    .await
-    {
+    let serialized = match serialize_value(ctx, serdes, value, serdes_ctx.clone()).await {
         Ok(serialized) => serialized,
-        Err(op_err) => {
-            // An async step keeps its START wait before the FAIL.
-            if asynchronous {
+        Err(err) => {
+            // An async step keeps its START wait before the FAIL. An
+            // awaited step waits only before a marked error ends the
+            // invocation.
+            if asynchronous || crate::serdes::is_retryable_serdes_error(&*err) {
                 await_start_write(ctx, &mut start).await?;
             }
+            let op_err = step_serialization_error(
+                ctx.route_serdes_error("serialize", wire_id, name, err)
+                    .await,
+            );
             // The fixed serialization wire type is the replay
             // discriminator: `replay_failure` matches it to reconstruct
             // `StepErrorKind::SerializationFailed`, so a handler that
@@ -1544,33 +1552,15 @@ fn build_fail_update(
 /// future directly. Taking `value` by ownership keeps the future `Send`
 /// without requiring `O: Sync`.
 ///
-/// A marked error ends the invocation
-/// ([`DurableContext::route_serdes_error`]), after `start`, the attempt's
-/// `START` write when the caller passes it, is answered; any other error
-/// becomes `SerializationFailed`.
+/// It returns the serdes error unchanged. The caller passes it to
+/// [`DurableContext::route_serdes_error`] before any other handling.
 async fn serialize_value<O, S: Serdes<O>>(
     ctx: &DurableContext,
-    name: Option<&str>,
     serdes: &S,
     value: O,
     serdes_ctx: SerdesContext,
-    start: Option<&mut Option<SubmittedWrite>>,
-) -> Result<String, OperationError> {
-    let operation_id = serdes_ctx.operation_id().to_owned();
-    match ctx.hold_activity(serdes.serialize(value, serdes_ctx)).await {
-        Ok(serialized) => Ok(serialized),
-        Err(err) => {
-            if let Some(start) = start
-                && crate::serdes::is_retryable_serdes_error(&*err)
-            {
-                await_start_write(ctx, start).await?;
-            }
-            Err(step_serialization_error(
-                ctx.route_serdes_error("serialize", &operation_id, name, err)
-                    .await,
-            ))
-        }
-    }
+) -> Result<String, BoxError> {
+    ctx.hold_activity(serdes.serialize(value, serdes_ctx)).await
 }
 
 /// Deserializes a step wire string through the configured serdes.
@@ -1773,11 +1763,9 @@ mod tests {
         let (dctx, _client) = context_over(Vec::new());
         let serialized = serialize_value(
             &dctx,
-            None,
             &crate::serdes::JsonSerdes,
             "hello".to_owned(),
             ctx.clone(),
-            None,
         )
         .await
         .unwrap();
@@ -1813,7 +1801,7 @@ mod tests {
         }
         let ctx = SerdesContext::new("op-1", "arn:test");
         let (dctx, _client) = context_over(Vec::new());
-        let result = serialize_value(&dctx, None, &Upper, "hello".to_owned(), ctx, None)
+        let result = serialize_value(&dctx, &Upper, "hello".to_owned(), ctx)
             .await
             .unwrap();
         assert_eq!(result, "\"HELLO\"");

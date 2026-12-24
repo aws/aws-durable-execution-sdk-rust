@@ -1389,10 +1389,11 @@ impl DurableContext {
     /// operation `wire_id`, whose retained `START` write `start` may still
     /// be in flight, and returns the outcome write's result.
     ///
-    /// The outcome is submitted before `START` is awaited, so it joins the
-    /// buffer behind `START` and a fast operation sends both in one
-    /// request, as the JavaScript SDK does. The SDK sends checkpoints in
-    /// order and a failed write stops every later one, so the outcome is
+    /// The outcome is submitted before `START` is awaited, so when `START`
+    /// was not sent yet, both share a request, as in the JavaScript SDK.
+    /// The `CheckpointDurableExecution` API applies the updates of one
+    /// request atomically. Across requests, the SDK sends checkpoints in
+    /// order and a failed write stops every later one. So the outcome is
     /// never recorded without `START`. A failed `START` still ends the
     /// invocation (see [`Self::await_retained_start`]) before the outcome's
     /// result is read.

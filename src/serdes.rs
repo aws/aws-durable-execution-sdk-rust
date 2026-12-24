@@ -231,6 +231,12 @@ pub trait Serdes<T>: Send + Sync + 'static {
     /// implementation must not block it (see the trait-level scheduling
     /// contract). An error is permanent unless it is marked with
     /// [`RetryableSerdesError`]; see [Failures](self#failures).
+    ///
+    /// For a default step, a child context and a map or parallel item, the
+    /// SDK can call `serialize` while the operation's `START` checkpoint is
+    /// still in flight. So a serializer with side effects, such as one that
+    /// uploads a large result, can run for an operation whose `START` the
+    /// service then rejects. At-least-once semantics allow this.
     fn serialize(
         &self,
         value: T,

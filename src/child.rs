@@ -597,7 +597,7 @@ where
     ///
     /// A live outcome write is queued behind `start`, the cycle's `START`
     /// write, without waiting for it, so both can travel in one request.
-    /// When `START` fails, the invocation ends and no outcome is written.
+    /// When `START` fails, the invocation ends and no outcome is recorded.
     #[expect(clippy::too_many_lines)] // reason: the two modes and both outcomes read better in one match
     async fn settle(
         self,

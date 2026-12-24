@@ -229,10 +229,11 @@ where
     ///
     /// - [`StepSemantics::AtLeastOnce`](crate::StepSemantics::AtLeastOnce) (default): re-execute the
     ///   step body on replay. The body starts without waiting for the
-    ///   `START` checkpoint, and the outcome is queued behind `START`, so a
-    ///   fast step's `START` and outcome can share a request. The step waits for both to be
-    ///   acknowledged; if `START` fails, the outcome is not recorded and the
-    ///   invocation fails.
+    ///   `START` checkpoint, and the outcome is queued behind `START`, so
+    ///   the two can share a request (see
+    ///   [`StepSemantics::AtLeastOnce`](crate::StepSemantics::AtLeastOnce)).
+    ///   The step waits for both to be acknowledged; if `START` fails, the
+    ///   outcome is not recorded and the invocation fails.
     /// - [`StepSemantics::AtMostOnce`](crate::StepSemantics::AtMostOnce): treat the interruption as a
     ///   failure and consult the retry strategy without re-executing. The
     ///   body starts only after `START` is acknowledged.
