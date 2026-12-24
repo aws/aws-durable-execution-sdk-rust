@@ -21344,7 +21344,7 @@ mod tests {
             let mut send = std::pin::pin!(send);
             tokio::select! {
                 biased;
-                outcome = &mut send => panic!("the call is held: {outcome:?}"),
+                outcome = &mut send => unreachable!("the call is held: {outcome:?}"),
                 () = api.entered.notified() => {}
             }
             let end = (&mut run).await.expect_err("the status poll fails");
