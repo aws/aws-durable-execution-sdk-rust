@@ -1248,6 +1248,7 @@ async fn handle_failure(
             if !pause || matches!(step_err.kind(), StepErrorKind::Interrupted) {
                 return Ok(RetryRecorded::NotPaused);
             }
+            let step_name = plugin_name.or(name);
             // One activity permit covers the pause call and the `on_pause`
             // hook, so the invocation does not suspend for lack of work
             // between them or while the hook runs. Another branch's
@@ -1255,13 +1256,13 @@ async fn handle_failure(
             // that answer ends the invocation even while the hook runs.
             let paused = ctx
                 .hold_activity(async {
-                    if !request_pause(ctx, wire_id, name, attempt).await {
+                    if !request_pause(ctx, wire_id, step_name, attempt).await {
                         return false;
                     }
                     if let Some(hook) = on_pause {
                         let info = StepPauseInfo {
                             durable_execution_arn: ctx.execution_arn().to_owned(),
-                            step_name: plugin_name.or(name).map(str::to_owned),
+                            step_name: step_name.map(str::to_owned),
                             step_id: wire_id.to_owned(),
                             attempt,
                             error: step_err,
@@ -1338,10 +1339,8 @@ fn pause_failure_warning(
 /// transport without pause support or a failed call returns `false` and
 /// leaves the normal retry in place; a failed call logs a warning.
 ///
-/// The reason names the step, or its wire ID when it has no name. The
-/// service accepts a step name of at most 256 characters in the `RETRY`
-/// saved before this call, so the reason stays under the 1024-character
-/// limit.
+/// The reason uses the name reported to the pause hook, including the
+/// `-submitter` suffix for a named callback, or the wire ID for an unnamed step.
 async fn request_pause(
     ctx: &DurableContext,
     wire_id: &str,
@@ -5657,8 +5656,7 @@ mod pause_tests {
         assert_eq!(reasons, [format!("Step \"{wire_id}\" failed attempt 1")]);
     }
 
-    /// The submitter step of `wait_for_callback` honors `pause`. It is
-    /// unnamed, so the reason names its wire ID.
+    /// The pause reason uses the same submitter name as the hook.
     #[tokio::test]
     async fn wait_for_callback_submitter_pauses() {
         let client = pausing_client(Ok(()));
@@ -5674,9 +5672,8 @@ mod pause_tests {
         let outcome =
             crate::driver::test_support::outcome_of(ctx.clone(), ownership, signal, callback).await;
         assert_eq!(outcome, InvocationOutcome::Pending);
-        let wire_id = crate::engine::compute_wire_id_public("1-2");
         let reasons: Vec<String> = client.pause_calls().into_iter().map(|c| c.reason).collect();
-        assert_eq!(reasons, [format!("Step \"{wire_id}\" failed attempt 1")]);
+        assert_eq!(reasons, ["Step \"cb-submitter\" failed attempt 1"]);
     }
 
     /// A retry without `pause`, from `RetryDecision::retry` or the default
