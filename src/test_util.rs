@@ -10094,8 +10094,8 @@ mod tests {
         backend.checkpoint_call_count()
     }
 
-    /// Two top-level steps awaited one after the other send four requests:
-    /// one for each `START` and `SUCCEED` update.
+    /// Two top-level steps awaited one after the other send two requests:
+    /// one for each step, carrying its `START` and `SUCCEED` updates.
     #[tokio::test(start_paused = true)]
     async fn top_level_steps_awaited_in_sequence_send_separate_requests() {
         let handler = |(), ctx: DurableContext| async move {
@@ -10107,7 +10107,7 @@ mod tests {
             Ok::<_, BoxError>(b)
         };
         let calls = checkpoint_calls(&LocalRunner::new().single_page(), handler).await;
-        assert_eq!(calls, 4, "one request per START and SUCCEED");
+        assert_eq!(calls, 2, "one request per step");
     }
 
     /// A transport that fails every call and counts how often it was used.
@@ -10904,7 +10904,8 @@ mod tests {
     }
 
     /// `checkpoint_latency` holds each checkpoint request for the latency
-    /// before the backend applies it, and changes nothing else.
+    /// before the backend applies it, and changes nothing else. The step
+    /// sends its START and SUCCEED in one request.
     #[tokio::test(start_paused = true)]
     async fn checkpoint_latency_delays_each_checkpoint() {
         let runner = LocalRunner::new().checkpoint_latency(std::time::Duration::from_millis(50));
@@ -10922,13 +10923,10 @@ mod tests {
             settle().await;
             tokio::time::advance(std::time::Duration::from_millis(49)).await;
             settle().await;
-            assert!(step_statuses(&backend).is_empty(), "START not applied yet");
-            tokio::time::advance(std::time::Duration::from_millis(1)).await;
-            settle().await;
-            assert_eq!(step_statuses(&backend), [OperationStatus::Started]);
-            tokio::time::advance(std::time::Duration::from_millis(49)).await;
-            settle().await;
-            assert_eq!(step_statuses(&backend), [OperationStatus::Started]);
+            assert!(
+                step_statuses(&backend).is_empty(),
+                "request not applied yet"
+            );
             tokio::time::advance(std::time::Duration::from_millis(1)).await;
             settle().await;
             assert_eq!(step_statuses(&backend), [OperationStatus::Succeeded]);
@@ -13587,7 +13585,8 @@ mod tests {
                 (),
             )
             .await?;
-        assert_eq!(result.output(), Some(&200), "{:?}", result.error_message());
+        // One request carries the step's START and SUCCEED.
+        assert_eq!(result.output(), Some(&100), "{:?}", result.error_message());
         Ok(())
     }
 
@@ -18485,6 +18484,27 @@ mod tests {
         }
     }
 
+    /// As [`steps_named`], with `AtMostOnce` steps, whose body waits for
+    /// the START response, so each START is applied on its own.
+    fn at_most_once_steps_named(
+        names: &'static [&'static str],
+    ) -> impl Fn((), DurableContext) -> Pin<Box<dyn Future<Output = Result<(), BoxError>> + Send>>
+    + Send
+    + Sync
+    + 'static {
+        move |(), ctx| {
+            Box::pin(async move {
+                for (index, name) in names.iter().enumerate() {
+                    ctx.step(move |_| async move { Ok(index) })
+                        .name(*name)
+                        .semantics(crate::StepSemantics::AtMostOnce)
+                        .await?;
+                }
+                Ok(())
+            })
+        }
+    }
+
     #[tokio::test]
     async fn reply_chosen_from_callback_id() {
         let run = LocalRunner::new().run(
@@ -18577,7 +18597,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn checkpoint_held_while_no_runner_future_waits() {
-        let run = LocalRunner::new().run(steps_named(&["a", "b"]), ());
+        let run = LocalRunner::new().run(at_most_once_steps_named(&["a", "b"]), ());
         let a = run.operation("a");
         let b = run.operation("b");
         a.wait_for_data(WaitingStatus::Started)
@@ -21443,8 +21463,8 @@ mod tests {
     async fn wait_for_data_returns_the_snapshot_at_the_recheck() {
         // The run itself keeps waiting, so the step's SUCCEED follows its
         // START at once. The waiter still reports the step as the START
-        // left it.
-        let run = LocalRunner::new().run(steps_named(&["a"]), ());
+        // left it. An `AtMostOnce` step sends its START on its own.
+        let run = LocalRunner::new().run(at_most_once_steps_named(&["a"]), ());
         let a = run.operation("a");
         let (result, op) = tokio::join!(run, a.wait_for_data(WaitingStatus::Started));
         result.expect("runner");

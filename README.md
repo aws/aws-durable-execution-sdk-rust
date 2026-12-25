@@ -272,10 +272,14 @@ map item and `parallel` or `parallel_mixed` branch with
 `NestingMode::Normal`, the outer context of `wait_for_callback`, and the
 outer context of a `with_retry` block with its own record queue their
 `START`, fire `on_operation_start`, and start their body without waiting for
-the `START` response, as JS does. Their outcome write waits for that
-response, and when the `START` write fails, the invocation ends without an
-outcome for the operation. An item or branch with `NestingMode::Flat`, a
-virtual child context and a virtual `with_retry` block write no record of
+the `START` response, as JS does. Except for the outer context of
+`wait_for_callback`, which waits for the `START` response before it writes
+its outcome, they queue their outcome behind `START` without waiting for
+its response either, so their `START` and outcome can share a request, and
+the operation returns once both are acknowledged. When the `START` write
+fails, the invocation ends without an outcome for the operation. An item
+or branch with `NestingMode::Flat`, a virtual child context and a virtual
+`with_retry` block write no record of
 their own, so they queue no `START` of their own; the attempts of a virtual
 `with_retry` block queue theirs.
 
@@ -603,9 +607,16 @@ Pass the options to `durable::run_with_options` or `durable::wrap`.
 
 `StepSemantics::AtLeastOnce` is the default: the SDK re-executes the
 body on resume if the previous attempt started but recorded no outcome.
-The body starts without waiting for the `START` checkpoint. The outcome is
-written only after `START` is acknowledged; if `START` fails, the outcome is
-not written and the invocation fails.
+The body starts without waiting for the `START` checkpoint, and the outcome
+is queued behind `START` without waiting for it either, as in the JavaScript
+SDK. The step returns once both are acknowledged. The two share a request
+only when `START` was not sent yet when the outcome is queued: when the body
+never yields, when `START` waits behind a request already in flight (as for
+map and parallel items), or while a nonzero `checkpoint_delay` holds it. A
+body with a yielding `.await` sends `START` on its own first. A request's
+updates are applied atomically, writes are sent in order, and a failed write
+stops every later one, so if `START` fails, the outcome is not recorded and
+the invocation fails.
 `AtMostOnce` treats that interruption as a failure and consults the
 retry strategy, so a non-idempotent body never runs twice for the same
 attempt. The strategy sees `StepErrorKind::Interrupted`, and the recorded

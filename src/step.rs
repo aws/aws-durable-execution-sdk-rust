@@ -182,9 +182,24 @@ pub enum StepSemantics {
     /// attempt if the process is interrupted between `Start` checkpoint and
     /// the outcome checkpoint.
     ///
-    /// The body starts without waiting for the `START` checkpoint. The
-    /// outcome is written only after `START` is acknowledged; if `START`
-    /// fails, the outcome is not written and the invocation fails.
+    /// The body starts without waiting for the `START` checkpoint, and
+    /// the outcome (`SUCCEED`, `RETRY` or `FAIL`) is queued behind `START`
+    /// without waiting for it either, as in the JavaScript SDK. The step
+    /// returns once both are acknowledged. The retry strategy and the
+    /// serializer can run before `START` is acknowledged.
+    ///
+    /// The two share a request only when `START` was not sent yet when the
+    /// outcome is queued: when the body never yields, when `START` waits
+    /// behind a request already in flight (as for map and parallel items),
+    /// or while a nonzero
+    /// [`checkpoint_delay`](crate::OptionsBuilder::checkpoint_delay) holds
+    /// it. A body with a yielding `.await` sends `START` on its own first.
+    ///
+    /// A request's updates are applied atomically, and the SDK sends
+    /// checkpoints in order, so the outcome is never recorded without
+    /// `START`; if `START` fails, the invocation fails. A step future that
+    /// is dropped while it waits for `START` still has its queued outcome
+    /// written.
     #[default]
     AtLeastOnce,
 
@@ -776,6 +791,7 @@ where
                 let attempt = self.ctx.get_attempt(&self.op_id).saturating_add(1);
                 handle_failure(
                     &self.ctx,
+                    None,
                     wire_id,
                     self.name.as_deref(),
                     self.sub_type.as_str(),
@@ -848,28 +864,15 @@ where
         }
     }
 
-    /// Awaits the `START` write an at-least-once attempt submitted before
-    /// its body ran, once the body has returned.
-    ///
-    /// A failed write fails the invocation, and no outcome is written. No
-    /// terminal `FAIL` is needed: at-least-once semantics allow the body to
-    /// run again in the next invocation.
-    async fn await_start(&self, start: Option<SubmittedWrite>) -> Result<(), OperationError> {
-        if let Some(start) = start
-            && let Err(err) = start.await
-        {
-            return self.ctx.checkpoint_failure_unrecoverable(err).await;
-        }
-        Ok(())
-    }
-
     /// Settles one attempt: checkpoints success or consults the retry
     /// strategy on failure.
     ///
     /// `start` is the attempt's `START` write when it is still in flight
-    /// (see [`StepPrelude::Run`]). A failed attempt awaits it before its
-    /// `RETRY` or `FAIL`. A successful attempt hands it to
-    /// [`handle_success`].
+    /// (see [`StepPrelude::Run`]). A default step's outcome write does not
+    /// wait for it: [`handle_success`] and [`handle_failure`] queue
+    /// `SUCCEED`, `RETRY` or `FAIL` behind it and then await both. An async
+    /// step awaits it before its `RETRY` or `FAIL`, and queues only its
+    /// `SUCCEED` behind it.
     async fn settle(
         &self,
         attempt: u32,
@@ -895,9 +898,15 @@ where
             .await
             .map(StepSettled::Done),
             Err((err, wire)) => {
-                self.await_start(start).await?;
+                // An async step keeps its START wait before RETRY or FAIL:
+                // only a default step's outcome is queued behind START.
+                let mut start = start;
+                if self.semantics == StepSemantics::AtLeastOnceAsync {
+                    await_start_write(&self.ctx, &mut start).await?;
+                }
                 handle_failure(
                     &self.ctx,
+                    start,
                     wire_id,
                     self.name.as_deref(),
                     self.sub_type.as_str(),
@@ -991,12 +1000,37 @@ async fn await_start_write(
     Ok(())
 }
 
+/// Writes `update`, the outcome of an attempt whose `START` write `start`
+/// may still be in flight, and returns the outcome write's result.
+///
+/// The outcome is submitted before `START` is awaited, so it joins the
+/// buffer behind `START`, and a fast attempt's `START` and outcome can
+/// share a request, as in the JavaScript SDK. The SDK sends checkpoints in order and a failed
+/// write stops every later one, so the outcome is never recorded without
+/// `START`. A failed `START` still fails the invocation here, before the
+/// outcome's result is read.
+async fn write_outcome_after_start(
+    ctx: &DurableContext,
+    start: &mut Option<SubmittedWrite>,
+    update: OperationUpdate,
+) -> Result<
+    Result<crate::client::CheckpointOutput, crate::client::ExecutionClientError>,
+    OperationError,
+> {
+    let outcome = ctx.submit_checkpoint_updates(vec![update]);
+    await_start_write(ctx, start).await?;
+    Ok(outcome.await)
+}
+
 /// Handles a successful step execution: serialize, checkpoint, return.
 ///
-/// `start` is the attempt's `START` write when it is still in flight. An
-/// awaited step awaits it before it serializes the value. An async step
-/// (see [`StepSemantics::AtLeastOnceAsync`]) awaits neither `START` nor
-/// `SUCCEED`: it queues `SUCCEED` behind `START`. The SDK sends
+/// `start` is the attempt's `START` write when it is still in flight. The
+/// value serializes while it is in flight. An awaited step queues
+/// `SUCCEED` behind it, then awaits both, and awaits it before a marked
+/// serialization failure ends the invocation. An async step (see
+/// [`StepSemantics::AtLeastOnceAsync`]) awaits neither `START` nor
+/// `SUCCEED`: it queues `SUCCEED` behind `START`, and awaits `START`
+/// before the `FAIL` of a serialization failure. The SDK sends
 /// checkpoints in order, and a failed write stops every later one (the
 /// write-failure latch), so `SUCCEED` is never recorded without `START`.
 ///
@@ -1018,9 +1052,6 @@ async fn handle_success<O, S: Serdes<O>>(
         attempt,
         asynchronous,
     } = spec;
-    if !asynchronous {
-        await_start_write(ctx, &mut start).await?;
-    }
     let serdes_ctx = SerdesContext::new(wire_id, ctx.execution_arn());
 
     // Serialize the result (ownership transfers to the serdes).
@@ -1031,19 +1062,31 @@ async fn handle_success<O, S: Serdes<O>>(
     // recorded FAIL instead of re-running the body: the body executes
     // exactly once, and a handler that catches the error branches on a
     // decision replay reproduces.
-    let serialized = match serialize_value(ctx, name, serdes, value, serdes_ctx.clone()).await {
+    //
+    // The value serializes while `START` is in flight. A marked serdes
+    // error ends the invocation, so an awaited step first awaits `START`:
+    // a failed `START` must decide the outcome of the invocation, not the
+    // retryable serdes fault.
+    let serialized = match serialize_value(ctx, serdes, value, serdes_ctx.clone()).await {
         Ok(serialized) => serialized,
-        Err(op_err) => {
-            // The FAIL is awaited, so it waits for START first, as every
-            // awaited outcome does.
-            await_start_write(ctx, &mut start).await?;
+        Err(err) => {
+            // An async step keeps its START wait before the FAIL. An
+            // awaited step waits only before a marked error ends the
+            // invocation.
+            if asynchronous || crate::serdes::is_retryable_serdes_error(&*err) {
+                await_start_write(ctx, &mut start).await?;
+            }
+            let op_err = step_serialization_error(
+                ctx.route_serdes_error("serialize", wire_id, name, err)
+                    .await,
+            );
             // The fixed serialization wire type is the replay
             // discriminator: `replay_failure` matches it to reconstruct
             // `StepErrorKind::SerializationFailed`, so a handler that
             // branches on the kind takes the same path live and replayed.
             let wire = crate::error::serialization_failure_wire(&op_err);
             let update = build_fail_update(wire_id, name, sub_type, ctx.parent_wire_id(), &wire);
-            if let Err(client_err) = ctx.checkpoint_updates(vec![update]).await {
+            if let Err(client_err) = write_outcome_after_start(ctx, &mut start, update).await? {
                 return ctx.checkpoint_failure_unrecoverable(client_err).await;
             }
             return Err(op_err
@@ -1095,6 +1138,13 @@ async fn handle_success<O, S: Serdes<O>>(
         }
         None => ctx.submit_checkpoint_updates(vec![update]),
     };
+    // An awaited step submitted `SUCCEED` behind its `START` before it
+    // waits for `START`, so both can go out in one request (see
+    // [`write_outcome_after_start`]). A failed `START` still fails the
+    // invocation here, and `SUCCEED` is never recorded without it.
+    if !asynchronous {
+        await_start_write(ctx, &mut start).await?;
+    }
     // A write that admission rejected is awaited, so the step stops there
     // as an awaited step does: the scope it runs in was abandoned, or the
     // invocation recorded a fatal error.
@@ -1168,6 +1218,7 @@ fn succeeded_hooks(
 #[expect(clippy::too_many_arguments)] // reason: the subtype joins the inputs every outcome update needs
 async fn handle_failure(
     ctx: &DurableContext,
+    mut start: Option<SubmittedWrite>,
     wire_id: &str,
     name: Option<&str>,
     sub_type: &str,
@@ -1235,7 +1286,7 @@ async fn handle_failure(
             // that the service answers without a token, or that is dropped
             // for a finished ancestor, never resolves, so no pause is
             // requested.
-            if let Err(client_err) = ctx.checkpoint_updates(vec![update]).await {
+            if let Err(client_err) = write_outcome_after_start(ctx, &mut start, update).await? {
                 return ctx.checkpoint_failure_unrecoverable(client_err).await;
             }
             attempt_ended(crate::OperationStatus::Pending, false);
@@ -1280,7 +1331,7 @@ async fn handle_failure(
         RetryDecision::Stop => {
             // Checkpoint FAIL (permanent).
             let update = build_fail_update(wire_id, name, sub_type, ctx.parent_wire_id(), &wire);
-            if let Err(client_err) = ctx.checkpoint_updates(vec![update]).await {
+            if let Err(client_err) = write_outcome_after_start(ctx, &mut start, update).await? {
                 return ctx.checkpoint_failure_unrecoverable(client_err).await;
             }
             attempt_ended(crate::OperationStatus::Failed, true);
@@ -1501,24 +1552,15 @@ fn build_fail_update(
 /// future directly. Taking `value` by ownership keeps the future `Send`
 /// without requiring `O: Sync`.
 ///
-/// A marked error ends the invocation
-/// ([`DurableContext::route_serdes_error`]); any other error becomes
-/// `SerializationFailed`.
+/// It returns the serdes error unchanged. The caller passes it to
+/// [`DurableContext::route_serdes_error`] before any other handling.
 async fn serialize_value<O, S: Serdes<O>>(
     ctx: &DurableContext,
-    name: Option<&str>,
     serdes: &S,
     value: O,
     serdes_ctx: SerdesContext,
-) -> Result<String, OperationError> {
-    let operation_id = serdes_ctx.operation_id().to_owned();
-    match ctx.hold_activity(serdes.serialize(value, serdes_ctx)).await {
-        Ok(serialized) => Ok(serialized),
-        Err(err) => Err(step_serialization_error(
-            ctx.route_serdes_error("serialize", &operation_id, name, err)
-                .await,
-        )),
-    }
+) -> Result<String, BoxError> {
+    ctx.hold_activity(serdes.serialize(value, serdes_ctx)).await
 }
 
 /// Deserializes a step wire string through the configured serdes.
@@ -1721,7 +1763,6 @@ mod tests {
         let (dctx, _client) = context_over(Vec::new());
         let serialized = serialize_value(
             &dctx,
-            None,
             &crate::serdes::JsonSerdes,
             "hello".to_owned(),
             ctx.clone(),
@@ -1760,7 +1801,7 @@ mod tests {
         }
         let ctx = SerdesContext::new("op-1", "arn:test");
         let (dctx, _client) = context_over(Vec::new());
-        let result = serialize_value(&dctx, None, &Upper, "hello".to_owned(), ctx)
+        let result = serialize_value(&dctx, &Upper, "hello".to_owned(), ctx)
             .await
             .unwrap();
         assert_eq!(result, "\"HELLO\"");
@@ -2991,14 +3032,13 @@ mod tests {
     }
 
     /// The SUCCEED write the service rejects carries the custom subtype,
-    /// and no terminal FAIL follows it: the step's record stays at its
-    /// accepted START.
+    /// and no terminal FAIL follows it. SUCCEED is queued behind START, so
+    /// both travel in the rejected request.
     #[tokio::test]
     async fn custom_sub_type_on_rejected_write_and_no_terminal_fail() {
         use crate::client::TestResponse;
 
         let (ctx, client) = context_over(Vec::new());
-        client.enqueue_checkpoint_response(TestResponse::Success(vec![]));
         client.enqueue_checkpoint_response(TestResponse::NonRetryableError(
             "payload rejected".to_owned(),
         ));
@@ -4958,8 +4998,20 @@ mod start_write_tests {
             .request_with(&OperationAction::Succeed)
             .expect("SUCCEED");
         assert_eq!(start.received, ms(0));
-        assert_eq!(succeed.received, ms(500), "SUCCEED waits for START");
-        assert_eq!(outcome, InvocationOutcome::Complete("1@1000".to_owned()));
+        assert_eq!(
+            succeed.received,
+            ms(0),
+            "SUCCEED is queued behind START without waiting for its response"
+        );
+        assert_eq!(
+            step_actions(&client),
+            [OperationAction::Start, OperationAction::Succeed]
+        );
+        assert_eq!(
+            outcome,
+            InvocationOutcome::Complete("1@500".to_owned()),
+            "the step returns once SUCCEED is answered: one round trip"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -4975,15 +5027,8 @@ mod start_write_tests {
             .collect();
         assert_eq!(
             actions,
-            vec![&OperationAction::Start],
-            "the first request carries only START"
-        );
-        assert!(
-            requests.iter().skip(1).any(|r| r
-                .updates
-                .iter()
-                .any(|u| u.action() == &OperationAction::Succeed)),
-            "SUCCEED is in a later request"
+            vec![&OperationAction::Start, &OperationAction::Succeed],
+            "START and SUCCEED wait in the buffer, in that order, and go out together"
         );
         assert!(matches!(outcome, InvocationOutcome::Complete(ref v) if v.starts_with("1@")));
     }
@@ -5095,7 +5140,7 @@ mod start_write_tests {
         let (_client, started, outcome) =
             timed_step(Duration::ZERO, StepSemantics::AtLeastOncePerRetry).await;
         assert_eq!(started, ms(0), "the body starts before START is answered");
-        assert_eq!(outcome, InvocationOutcome::Complete("1@1000".to_owned()));
+        assert_eq!(outcome, InvocationOutcome::Complete("1@500".to_owned()));
 
         let (_client, started, _outcome) =
             timed_step(Duration::ZERO, StepSemantics::AtMostOncePerRetry).await;
@@ -5131,7 +5176,7 @@ mod start_write_tests {
     async fn at_least_once_async_waits_for_fail_response() {
         let (client, returned) = failing_step(StepSemantics::AtLeastOnceAsync).await;
         let fail = client.request_with(&OperationAction::Fail).expect("FAIL");
-        assert_eq!(fail.received, ms(500));
+        assert_eq!(fail.received, ms(500), "FAIL waits for the START response");
         assert_eq!(returned, ms(1000), "the step waits for FAIL");
     }
 
@@ -5144,7 +5189,9 @@ mod start_write_tests {
     }
 
     /// Asserts that a drive whose `START` write failed failed the
-    /// execution with the checkpoint error's type, and wrote no outcome.
+    /// execution with the checkpoint error's type, and sent no outcome
+    /// without its `START`: an outcome queued behind `START` travels in the
+    /// rejected request, and nothing is sent after it.
     fn assert_failed_without_outcome(client: &LatencyClient, outcome: &InvocationOutcome) {
         let InvocationOutcome::Failed { error } = outcome else {
             unreachable!("expected a failed execution, got {outcome:?}");
@@ -5154,7 +5201,25 @@ mod start_write_tests {
             Some(crate::error::CHECKPOINT_EXECUTION_FAILED_ERROR_TYPE)
         );
         assert!(client.request_with(&OperationAction::Start).is_some());
-        assert!(!client.received_outcome(), "no outcome update was sent");
+        let requests = client.requests();
+        for request in &requests {
+            let has =
+                |action: &OperationAction| request.updates.iter().any(|u| u.action() == action);
+            if has(&OperationAction::Succeed)
+                || has(&OperationAction::Fail)
+                || has(&OperationAction::Retry)
+            {
+                assert!(
+                    has(&OperationAction::Start),
+                    "an outcome was sent without its START"
+                );
+            }
+        }
+        assert_eq!(
+            requests.len(),
+            1,
+            "nothing is sent after the rejected START request"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -5213,6 +5278,168 @@ mod start_write_tests {
         .expect("no panic");
         assert_eq!(checks.load(Ordering::SeqCst), 1, "the check ran once");
         assert_failed_without_outcome(&client, &outcome);
+    }
+
+    /// A serdes whose `serialize` fails with a `RetryableSerdesError`.
+    struct MarkedSerializeFailure;
+
+    impl crate::serdes::Serdes<u32> for MarkedSerializeFailure {
+        // reason: the trait's async-fn form
+        #[expect(clippy::unused_async_trait_impl)]
+        async fn serialize(
+            &self,
+            _value: u32,
+            _ctx: crate::serdes::SerdesContext,
+        ) -> Result<String, crate::BoxError> {
+            Err(crate::serdes::RetryableSerdesError::new("transient").into())
+        }
+
+        // reason: the trait's async-fn form
+        #[expect(clippy::unused_async_trait_impl)]
+        async fn deserialize(
+            &self,
+            _data: String,
+            _ctx: crate::serdes::SerdesContext,
+        ) -> Result<u32, crate::BoxError> {
+            Ok(0)
+        }
+    }
+
+    /// A serdes whose `serialize` fails with an unmarked error.
+    struct SerializeFailure;
+
+    impl crate::serdes::Serdes<u32> for SerializeFailure {
+        // reason: the trait's async-fn form
+        #[expect(clippy::unused_async_trait_impl)]
+        async fn serialize(
+            &self,
+            _value: u32,
+            _ctx: crate::serdes::SerdesContext,
+        ) -> Result<String, crate::BoxError> {
+            Err("cannot encode".into())
+        }
+
+        // reason: the trait's async-fn form
+        #[expect(clippy::unused_async_trait_impl)]
+        async fn deserialize(
+            &self,
+            _data: String,
+            _ctx: crate::serdes::SerdesContext,
+        ) -> Result<u32, crate::BoxError> {
+            Ok(0)
+        }
+    }
+
+    /// The `FAIL` of a result that fails to serialize: a default step
+    /// queues it behind `START`, and an async step sends it only after the
+    /// `START` response, as before.
+    #[tokio::test(start_paused = true)]
+    async fn serialization_failure_fail_timing_by_semantics() {
+        for (semantics, expected) in [
+            (StepSemantics::AtLeastOnce, ms(0)),
+            (StepSemantics::AtLeastOnceAsync, ms(500)),
+        ] {
+            let client = Arc::new(LatencyClient::new(LATENCY));
+            drive_handler(
+                latency_ctx(&client, Duration::ZERO),
+                None,
+                move |ctx| async move {
+                    let result = ctx
+                        .step(|_| async { Ok(1_u32) })
+                        .name("s")
+                        .semantics(semantics)
+                        .serdes(SerializeFailure)
+                        .await;
+                    assert!(result.is_err(), "{semantics:?}");
+                    Ok("done".to_owned())
+                },
+            )
+            .await
+            .expect("no panic");
+            let fail = client.request_with(&OperationAction::Fail).expect("FAIL");
+            assert_eq!(fail.received, expected, "{semantics:?}");
+        }
+    }
+
+    /// A default step whose result fails to serialize with a marked error
+    /// while its `START` is in flight waits for `START` before the serdes
+    /// fault ends the invocation. So a rejected `START` fails the
+    /// execution, and the retryable fault cannot mask it.
+    #[tokio::test(start_paused = true)]
+    async fn marked_serialize_failure_waits_for_start() {
+        let client = Arc::new(LatencyClient::new(LATENCY).failing_start());
+        let outcome = drive_handler(
+            latency_ctx(&client, Duration::ZERO),
+            None,
+            move |ctx| async move {
+                ctx.step(|_| async { Ok(1_u32) })
+                    .name("s")
+                    .serdes(MarkedSerializeFailure)
+                    .await
+                    .map_err(wire_err)?;
+                Ok("done".to_owned())
+            },
+        )
+        .await
+        .expect("no panic");
+        assert_failed_without_outcome(&client, &outcome);
+    }
+
+    /// A default step whose body fails at once, and whose strategy
+    /// retries, sends its `START` and `RETRY` in one request.
+    #[tokio::test(start_paused = true)]
+    async fn fast_failure_sends_start_and_retry_together() {
+        let client = Arc::new(LatencyClient::new(LATENCY));
+        let outcome = drive_handler(
+            latency_ctx(&client, Duration::ZERO),
+            None,
+            move |ctx| async move {
+                ctx.step(|_| async { Err::<u32, crate::BoxError>("boom".into()) })
+                    .name("s")
+                    .retry_strategy(|_, _| crate::RetryDecision::retry(Duration::from_secs(5)))
+                    .await
+                    .map_err(wire_err)?;
+                Ok("done".to_owned())
+            },
+        )
+        .await
+        .expect("no panic");
+        assert_eq!(outcome, InvocationOutcome::Pending);
+        let first = client.requests().first().cloned().expect("a request");
+        let actions: Vec<_> = first.updates.iter().map(|u| u.action().clone()).collect();
+        assert_eq!(actions, [OperationAction::Start, OperationAction::Retry]);
+    }
+
+    /// A default step whose body fails after its `START` was sent on its
+    /// own queues its `RETRY` behind it. When `START` is rejected, the
+    /// `RETRY` is never sent and the execution fails.
+    #[tokio::test(start_paused = true)]
+    async fn rejected_start_drops_queued_retry() {
+        let client = Arc::new(LatencyClient::new(LATENCY).failing_start());
+        let outcome = drive_handler(
+            latency_ctx(&client, Duration::ZERO),
+            None,
+            move |ctx| async move {
+                ctx.step(|_| async {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    Err::<u32, crate::BoxError>("boom".into())
+                })
+                .name("s")
+                .retry_strategy(|_, _| crate::RetryDecision::retry(Duration::from_secs(5)))
+                .await
+                .map_err(wire_err)?;
+                Ok("done".to_owned())
+            },
+        )
+        .await
+        .expect("no panic");
+        assert_failed_without_outcome(&client, &outcome);
+        let start = client.request_with(&OperationAction::Start).expect("START");
+        assert_eq!(start.updates.len(), 1, "START was sent on its own");
+        assert!(
+            !client.received_outcome(),
+            "the queued RETRY was never sent"
+        );
     }
 
     /// Asserts that a drive whose body or check panicked with `"boom"`
@@ -5759,6 +5986,7 @@ mod pause_tests {
         let wire_id = crate::engine::compute_wire_id_public("1-1");
         let failure = handle_failure(
             &item,
+            None,
             &wire_id,
             Some("s"),
             STEP_SUB_TYPE,

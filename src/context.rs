@@ -1385,9 +1385,32 @@ impl DurableContext {
         }
     }
 
+    /// Writes `updates`, the outcome `action` of the child-backed
+    /// operation `wire_id`, whose retained `START` write `start` may still
+    /// be in flight, and returns the outcome write's result.
+    ///
+    /// The outcome is submitted before `START` is awaited, so when `START`
+    /// was not sent yet, both share a request, as in the JavaScript SDK.
+    /// The `CheckpointDurableExecution` API applies the updates of one
+    /// request atomically. Across requests, the SDK sends checkpoints in
+    /// order and a failed write stops every later one. So the outcome is
+    /// never recorded without `START`. A failed `START` still ends the
+    /// invocation (see [`Self::await_retained_start`]) before the outcome's
+    /// result is read.
+    pub(crate) async fn checkpoint_outcome_after_start(
+        &self,
+        wire_id: &str,
+        start: Option<SubmittedWrite>,
+        action: OperationAction,
+        updates: Vec<OperationUpdate>,
+    ) -> Result<Result<CheckpointOutput, ExecutionClientError>, OperationError> {
+        let outcome = self.submit_checkpoint_updates(updates);
+        self.await_retained_start(wire_id, start, action).await?;
+        Ok(outcome.await)
+    }
+
     /// Waits for `start`, the retained `START` write of the child-backed
-    /// operation `wire_id`, before the operation writes its outcome
-    /// `action`. A failed `START` ends the invocation, as
+    /// operation `wire_id`, which carries the outcome `action`. A failed `START` ends the invocation, as
     /// [`Self::checkpoint_failure_unrecoverable`] describes, and the
     /// outcome is never written. `None` means the operation's `START` was
     /// recorded before this cycle.
@@ -9124,8 +9147,9 @@ mod change_hook_tests {
     }
 
     /// The retained `START` write of a default step, which its start step
-    /// reserved, delivers the `STARTED` change when the step awaits it: the
-    /// change is reported before the step sends its `SUCCEED`.
+    /// reserved, still delivers its change when the step awaits it, though
+    /// the step queues its `SUCCEED` behind it and both travel in one
+    /// request.
     #[tokio::test]
     async fn retained_start_write_reports_its_change() {
         let recorder = Changes::default();
@@ -9167,7 +9191,15 @@ mod change_hook_tests {
         let seen = seen.lock().unwrap().clone();
         assert_eq!(
             seen,
-            [(OperationAction::Start, 0), (OperationAction::Succeed, 1)],
+            [(OperationAction::Start, 0), (OperationAction::Succeed, 0)],
+            "{:?}",
+            recorder.timeline()
+        );
+        assert!(
+            recorder
+                .timeline()
+                .iter()
+                .any(|e| e.starts_with("change:s:")),
             "{:?}",
             recorder.timeline()
         );

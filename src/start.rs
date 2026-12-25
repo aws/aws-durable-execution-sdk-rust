@@ -703,10 +703,15 @@ mod tests {
         Arc<std::sync::atomic::AtomicBool>,
     );
 
+    /// The `(id, action)` of every update of every request received, one
+    /// entry per request.
+    type RecordedRequests = Arc<Mutex<Vec<Vec<(String, OperationAction)>>>>;
+
     /// A client that fails, with a non-retryable error, the request that
     /// carries the `START` of `target`, and accepts every other request.
     struct FailStartClient {
         target: &'static str,
+        requests: RecordedRequests,
     }
 
     /// The error [`FailStartClient`] returns.
@@ -728,6 +733,12 @@ mod tests {
             let fails = updates
                 .iter()
                 .any(|u| u.action() == &OperationAction::Start && u.name() == Some(self.target));
+            self.requests.lock().unwrap().push(
+                updates
+                    .iter()
+                    .map(|u| (u.id().to_owned(), u.action().clone()))
+                    .collect(),
+            );
             Box::pin(async move {
                 if fails {
                     Err(start_rejection())
@@ -752,8 +763,8 @@ mod tests {
         }
     }
 
-    /// The child-backed operations whose outcome waits for a failed
-    /// `START` (test 26).
+    /// The child-backed operations whose outcome is never recorded without
+    /// a failed `START` (test 26).
     #[derive(Debug, Clone, Copy)]
     enum Settler {
         ChildSuccess,
@@ -935,9 +946,13 @@ mod tests {
     #[expect(clippy::too_many_lines)] // reason: the test's setup and its ordered checks read as one scenario
     async fn outcome_waits_for_failed_start(case: Settler) {
         let target = case.target();
+        let requests: RecordedRequests = Arc::default();
         let ctx = context(
             Vec::new(),
-            Arc::new(FailStartClient { target }),
+            Arc::new(FailStartClient {
+                target,
+                requests: Arc::clone(&requests),
+            }),
             Duration::ZERO,
             None,
         );
@@ -1008,10 +1023,13 @@ mod tests {
                 flag.load(std::sync::atomic::Ordering::SeqCst),
                 "{case:?}: the outcome path polls the retained START"
             );
+            // The outcome is queued behind the held START instead of
+            // waiting for its response, so a fast operation sends both in
+            // one request.
             assert_eq!(
                 outcomes_of(&submissions.lock().unwrap(), &id),
-                0,
-                "{case:?}: no outcome while START is held"
+                1,
+                "{case:?}: the outcome is queued while START is held"
             );
             gate.notify_one();
             wait_until("the invocation's fatal error", || {
@@ -1032,10 +1050,32 @@ mod tests {
             for _ in 0..10 {
                 tokio::task::yield_now().await;
             }
+            // No request carries the outcome without the START it follows,
+            // and nothing is sent after the rejected request.
+            let requests = requests.lock().unwrap();
+            for request in requests.iter() {
+                let has = |action: &OperationAction| {
+                    request.iter().any(|(rid, a)| rid == &id && a == action)
+                };
+                if has(&OperationAction::Succeed) || has(&OperationAction::Fail) {
+                    assert!(
+                        has(&OperationAction::Start),
+                        "{case:?}: an outcome was sent without its START: {request:?}"
+                    );
+                }
+            }
+            let rejected = requests
+                .iter()
+                .position(|request| {
+                    request
+                        .iter()
+                        .any(|(rid, a)| rid == &id && a == &OperationAction::Start)
+                })
+                .expect("the START request was sent");
             assert_eq!(
-                outcomes_of(&submissions.lock().unwrap(), &id),
-                0,
-                "{case:?}: no outcome after the failed START"
+                rejected + 1,
+                requests.len(),
+                "{case:?}: nothing is sent after the failed START: {requests:?}"
             );
         };
         tokio::select! {

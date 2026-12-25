@@ -1463,12 +1463,26 @@ async fn step_terminal_replay_fires_nothing() {
     assert_eq!(ops.recs().len(), 4);
 }
 
-#[tokio::test]
+/// A step whose body outlasts its START round trip, so the START is
+/// recorded on its own before the SUCCEED. Under paused tokio time the
+/// clock advances only once the runtime is idle, after the START request
+/// was answered.
+async fn slow_step_a(_e: (), ctx: DurableContext) -> Result<String, BoxError> {
+    Ok(ctx
+        .step(|_| async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            Ok("task-a".to_owned())
+        })
+        .name("a")
+        .await?)
+}
+
+#[tokio::test(start_paused = true)]
 async fn step_reentry_after_interruption() {
     let ops = Ops::default();
     let result = ops_runner(&ops)
         .fail_checkpoints_after_retryable(1, 1)
-        .run(step_a, ())
+        .run(slow_step_a, ())
         .await
         .expect("runner");
     assert!(result.is_success());
@@ -4014,14 +4028,14 @@ async fn serialization_failure_end_carries_error() {
     assert_none_virtual(&tree);
 }
 
-/// A rejected `SUCCEED` write of a child context fails the execution, and
-/// no end hook fires for the child.
+/// A rejected `SUCCEED` write of a child context, which travels with its
+/// `START`, fails the execution, and no end hook fires for the child.
 #[tokio::test]
 async fn failed_child_write_fires_no_end_hook() {
     let tree = Tree::contexts();
     let result = tree
         .runner()
-        .fail_checkpoints_after(1, 1)
+        .fail_checkpoints_after(0, 1)
         .run(
             |_e: (), ctx: DurableContext| async move {
                 Ok::<u32, BoxError>(
@@ -4035,6 +4049,43 @@ async fn failed_child_write_fires_no_end_hook() {
         .await
         .expect("runner");
     assert!(result.is_failure());
+    let hooks: Vec<(usize, &str)> = tree.of("parent").iter().map(|r| (r.inv, r.hook)).collect();
+    assert_eq!(hooks, [(1, "start")]);
+}
+
+/// A rejected `SUCCEED` write of a child context whose `START` was
+/// accepted on its own fails the execution, leaves the child `STARTED`,
+/// and fires no end hook for the child. Under paused tokio time the
+/// child's body sleeps until the runtime is idle, after its `START` was
+/// answered, so the `SUCCEED` goes in the next request.
+#[tokio::test(start_paused = true)]
+async fn failed_child_write_after_accepted_start_fires_no_end_hook() {
+    let tree = Tree::contexts();
+    let result = tree
+        .runner()
+        .fail_checkpoints_after(1, 1)
+        .run(
+            |_e: (), ctx: DurableContext| async move {
+                Ok::<u32, BoxError>(
+                    ctx.run_in_child_context(|_child| async {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        Ok(1_u32)
+                    })
+                    .name("parent")
+                    .await?,
+                )
+            },
+            (),
+        )
+        .await
+        .expect("runner");
+    assert!(result.is_failure());
+    let parent = result
+        .operations()
+        .iter()
+        .find(|op| op.name() == Some("parent"))
+        .expect("the child's START was recorded");
+    assert_eq!(parent.status(), OperationStatus::Started);
     let hooks: Vec<(usize, &str)> = tree.of("parent").iter().map(|r| (r.inv, r.hook)).collect();
     assert_eq!(hooks, [(1, "start")]);
 }
@@ -5614,8 +5665,9 @@ async fn step_completion_reports_one_succeeded_change() {
     );
 }
 
-/// A default step calls `on_operation_start` before the change that
-/// lists it `Started`.
+/// A default step calls `on_operation_start` before the first change that
+/// lists it. Its START and SUCCEED travel in one request, so that change
+/// lists it `Succeeded`.
 #[tokio::test]
 async fn operation_start_precedes_start_change() {
     let plugin = ChangeRecorder::default();
@@ -5632,8 +5684,28 @@ async fn operation_start_precedes_start_change() {
         )
         .await
         .expect("runner");
-    let (change, start) = plugin.started_change_and_start("a");
-    assert!(start < change, "{:?}", plugin.events());
+    let events = plugin.events();
+    let change = events
+        .iter()
+        .position(|event| {
+            matches!(event, ChangeEvent::Change { updated, .. }
+                if lists(updated, "a", OperationStatus::Succeeded))
+        })
+        .expect("a change lists the operation SUCCEEDED");
+    assert!(
+        events.iter().take(change).all(|event| !matches!(
+            event,
+            ChangeEvent::Change { updated, .. } if lists(updated, "a", OperationStatus::Started)
+        )),
+        "{events:?}"
+    );
+    let start = events
+        .iter()
+        .position(|event| {
+            matches!(event, ChangeEvent::Start { name: Some(started), .. } if started == "a")
+        })
+        .expect("the operation's start hook ran");
+    assert!(start < change, "{events:?}");
 }
 
 /// A wait, an at-most-once step and `create_callback` get the change that

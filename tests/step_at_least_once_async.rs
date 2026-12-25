@@ -473,13 +473,14 @@ async fn step_time(own: Option<StepSemantics>) -> Duration {
 
 /// `default_step_semantics` reaches the steps of a wrapped handler, and a
 /// step's own semantics wins: the async step waits for neither `START`
-/// nor `SUCCEED`.
+/// nor `SUCCEED`, and the default step waits for the one request that
+/// carries both.
 #[tokio::test(start_paused = true)]
 async fn default_step_semantics_applies_to_steps() {
     assert_eq!(step_time(None).await, Duration::ZERO);
     assert_eq!(
         step_time(Some(StepSemantics::AtLeastOnce)).await,
-        Duration::from_millis(600)
+        Duration::from_millis(300)
     );
 }
 

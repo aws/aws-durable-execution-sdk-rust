@@ -945,9 +945,10 @@ async fn failed_write_sends_nothing_more() {
     let (result, recorder) = caught_step(&transport, Vec::new(), &runs).await;
     assert_execution_failed(&result, &recorder);
     let requests = transport.requests();
-    assert_eq!(requests.len(), 2, "{requests:?}");
+    // The step's START and SUCCEED travel in the one rejected request.
+    assert_eq!(requests.len(), 1, "{requests:?}");
     assert!(has(&requests[0], "s", &OperationAction::Start));
-    assert!(has(&requests[1], "s", &OperationAction::Succeed));
+    assert!(has(&requests[0], "s", &OperationAction::Succeed));
 }
 
 #[tokio::test(start_paused = true)]
