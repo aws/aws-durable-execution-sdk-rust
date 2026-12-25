@@ -837,10 +837,8 @@ mod tests {
         // waker panics, which is a panic in the turn and outside every
         // exporter.
         let waker = std::task::Waker::from(Arc::new(PanicsOnWake));
-        let mut drain_a = Box::pin(scheduler.drain(&a));
-        let polled = drain_a
-            .as_mut()
-            .poll(&mut std::task::Context::from_waker(&waker));
+        let drain_a = std::pin::pin!(scheduler.drain(&a));
+        let polled = drain_a.poll(&mut std::task::Context::from_waker(&waker));
         assert!(polled.is_pending());
         // This drain and this flush are requested before the pump's first
         // turn, and no call after the panic starts a pump. So they complete

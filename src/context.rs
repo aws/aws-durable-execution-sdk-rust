@@ -6875,7 +6875,8 @@ mod tests {
             {
                 let span = tracing::info_span!("contributor-span");
                 let _entered = span.enter();
-                let mut fut = Box::pin(ctx.checkpoint_updates(vec![make_update("op-dropped")]));
+                let mut fut =
+                    std::pin::pin!(ctx.checkpoint_updates(vec![make_update("op-dropped")]));
                 let mut poll_cx = std::task::Context::from_waker(std::task::Waker::noop());
                 assert!(
                     Future::poll(fut.as_mut(), &mut poll_cx).is_pending(),
@@ -8368,7 +8369,8 @@ mod coordinator_tests {
         let coordinator = Arc::clone(ctx.coordinator());
         let registered = tokio::time::Instant::now();
         let wire = "missing".to_owned();
-        let mut wait = Box::pin(ctx.wait_for_record(&wire, |s| *s == CheckpointStatus::Succeeded));
+        let mut wait =
+            std::pin::pin!(ctx.wait_for_record(&wire, |s| *s == CheckpointStatus::Succeeded));
         let polled = futures_poll_once(wait.as_mut());
         assert!(polled.is_pending());
         assert_eq!(
@@ -8410,7 +8412,8 @@ mod coordinator_tests {
         let ctx = ctx_with(log, &client);
         let coordinator = Arc::clone(ctx.coordinator());
         let schedule = Schedule::idle(&coordinator);
-        let mut wait = Box::pin(ctx.wait_for_record(&wire, |s| *s != CheckpointStatus::Started));
+        let mut wait =
+            std::pin::pin!(ctx.wait_for_record(&wire, |s| *s != CheckpointStatus::Started));
         assert!(schedule.poll(wait.as_mut()).is_ready());
         assert_eq!(coordinator.live_waits(), 0);
         assert_eq!(client.call_count(), 0);
@@ -8454,7 +8457,7 @@ mod coordinator_tests {
             *hook.borrow_mut() = Some((Arc::clone(&log), Arc::clone(&coordinator), wire.clone()));
         });
         let schedule = Schedule::idle(&coordinator);
-        let mut wait = Box::pin(ctx.wait_for_record(&wire, merge_during_first_read));
+        let mut wait = std::pin::pin!(ctx.wait_for_record(&wire, merge_during_first_read));
         assert!(schedule.poll(wait.as_mut()).is_pending());
         assert_eq!(
             schedule.state(),
@@ -9779,8 +9782,9 @@ mod change_hook_tests {
                 let calls = Arc::clone(&recorder.calls);
                 let resolved = Arc::clone(&resolved);
                 std::thread::spawn(move || {
-                    let mut wait =
-                        Box::pin(ctx.wait_for_record("d", |s| *s == CheckpointStatus::Succeeded));
+                    let mut wait = std::pin::pin!(
+                        ctx.wait_for_record("d", |s| *s == CheckpointStatus::Succeeded)
+                    );
                     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                     while poll_rx.recv().is_ok() {
                         let ready = wait.as_mut().poll(&mut cx).is_ready();
