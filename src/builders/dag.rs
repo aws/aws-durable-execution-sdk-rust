@@ -785,11 +785,13 @@ pub struct DagResult {
 /// Call task methods such as [`DagContext::step`] during registration. A
 /// clone of this context shares the registration state.
 ///
-/// Do not keep the DAG context or a task handle after `register` returns.
-/// After that, `.name(...)` and every method on a named task builder or a
-/// task handle fail the execution with a `DagRegistrationClosedError` that
-/// names the task. An unnamed builder records nothing, because no task exists
-/// until `.name(...)`.
+/// Do not keep the DAG context, or a task handle for registration, after
+/// `register` returns. After that, `.name(...)` and the methods that change a
+/// task fail the execution with a `DagRegistrationClosedError` that names the
+/// task. These are the methods on a named task builder and
+/// [`TaskHandle::after`]. An unnamed builder records nothing, because no task
+/// exists until `.name(...)`. [`TaskHandle::name`] and [`TaskHandle::task_id`]
+/// never fail, and a task's callback reads a dependency through its handle.
 ///
 /// Task methods return no error. An invalid task call adds no task and
 /// records the first failure. The awaited DAG returns that failure.
@@ -1064,11 +1066,13 @@ impl DurableContext {
     /// context the task receives. An operation on an outer context fails the
     /// execution with a context usage error.
     ///
-    /// Do not keep the DAG context or a task handle after `register` returns.
-    /// After that, `.name(...)` and every method on a named task builder or a
-    /// task handle fail the execution with a `DagRegistrationClosedError` that
-    /// names the task. An unnamed builder records nothing, because no task
-    /// exists until `.name(...)`.
+    /// Do not keep the DAG context, or a task handle for registration, after
+    /// `register` returns. After that, `.name(...)` and the methods that change a
+    /// task fail the execution with a `DagRegistrationClosedError` that names the
+    /// task. These are the methods on a named task builder and
+    /// [`TaskHandle::after`]. An unnamed builder records nothing, because no task
+    /// exists until `.name(...)`. [`TaskHandle::name`] and [`TaskHandle::task_id`]
+    /// never fail, and a task's callback reads a dependency through its handle.
     ///
     /// Task methods return no error. An invalid task call adds no task and
     /// records the first failure. The awaited DAG returns that failure.
